@@ -340,6 +340,56 @@ struct OllamaKitTests {
         #expect(userReply.senderLabel == "You")
     }
 
+    @Test func librarySearchHTMLAndTagsParsing() {
+        let sampleSearchHTML = """
+        <ul role="list" class="overflow-hidden">
+          <li>
+            <a href="/library/gemma4">
+              <div><h2 title="gemma4"><span>gemma4</span></h2></div>
+              <div>
+                <span class="text-indigo-600">vision</span>
+                <span class="text-indigo-600">thinking</span>
+              </div>
+              <p class="mt-1 line-clamp-2">Gemma 4 models &amp; reasoning support.</p>
+              <div>
+                <span title="30,919,881 downloads"><svg></svg><span>30.9M</span></span>
+                <span title="Context window"><svg></svg><span>256K</span></span>
+                <span class="text-blue-600">e2b</span>
+                <span class="text-blue-600">e4b</span>
+                <span class="text-blue-600">12b</span>
+              </div>
+            </a>
+          </li>
+        </ul>
+        """
+
+        let parsed = OllamaLibrarySearch.parseSearchHTML(sampleSearchHTML)
+        #expect(parsed.count == 1)
+        #expect(parsed[0].name == "gemma4")
+        #expect(parsed[0].description == "Gemma 4 models & reasoning support.")
+        #expect(parsed[0].capabilities == ["vision", "thinking"])
+        #expect(parsed[0].sizes == ["e2b", "e4b", "12b"])
+        #expect(parsed[0].pulls == "30.9M")
+        #expect(parsed[0].contextWindow == "256K")
+
+        let sampleTagsHTML = """
+        <div>
+          <a href="/library/gemma4:latest">gemma4:latest</a>
+          <p>6.6GB - 9.5GB</p>
+          <a href="/library/gemma4:cloud">gemma4:cloud</a>
+          <a href="/library/gemma4:e2b">gemma4:e2b</a>
+          <p>4.6GB - 7.5GB</p>
+          <a href="/library/gemma4:12b">gemma4:12b</a>
+          <p>7.7GB - 8.0GB</p>
+        </div>
+        """
+
+        let parsedTags = OllamaLibrarySearch.parseTagsHTML(sampleTagsHTML, modelName: "gemma4")
+        #expect(parsedTags.map(\.fullTag) == ["gemma4:latest", "gemma4:e2b", "gemma4:12b"])
+        #expect(parsedTags[1].sizeDescription == "4.6GB - 7.5GB")
+        #expect(parsedTags[2].sizeDescription == "7.7GB - 8.0GB")
+    }
+
     // MARK: - Test Fixtures
 
     private func makeTempDir() throws -> URL {

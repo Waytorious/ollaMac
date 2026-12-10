@@ -4,9 +4,8 @@ import Quartz
 import SwiftUI
 
 private extension NSToolbarItem.Identifier {
+    static let ollamacSidebarActions = NSToolbarItem.Identifier("OllaMac.toolbar.sidebarActions")
     static let ollamacModelPicker = NSToolbarItem.Identifier("OllaMac.toolbar.modelPicker")
-    static let ollamacManageModels = NSToolbarItem.Identifier("OllaMac.toolbar.manageModels")
-    static let ollamacSettings = NSToolbarItem.Identifier("OllaMac.toolbar.settings")
 }
 
 @MainActor
@@ -74,6 +73,13 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             splitVC.splitView.setPosition(260, ofDividerAt: 0)
         }
         window.setFrameAutosaveName("OllaMacMainWindow")
+
+        splitVC.onSidebarCollapsedChanged = { [weak self] collapsed in
+            self?.updateSidebarToolbarActions(isCollapsed: collapsed)
+        }
+        if splitVC.isSidebarCollapsed {
+            updateSidebarToolbarActions(isCollapsed: true)
+        }
     }
 
     @available(*, unavailable)
@@ -85,16 +91,29 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         splitViewController.toggleSidebar(nil)
     }
 
+    private func updateSidebarToolbarActions(isCollapsed: Bool) {
+        guard let toolbar = window?.toolbar else { return }
+        if isCollapsed {
+            if let idx = toolbar.items.firstIndex(where: { $0.itemIdentifier == .ollamacSidebarActions }) {
+                toolbar.removeItem(at: idx)
+            }
+        } else {
+            if !toolbar.items.contains(where: { $0.itemIdentifier == .ollamacSidebarActions }) {
+                let insertIdx = toolbar.items.firstIndex(where: { $0.itemIdentifier == .toggleSidebar }).map { $0 + 1 } ?? 0
+                toolbar.insertItem(withItemIdentifier: .ollamacSidebarActions, at: insertIdx)
+            }
+        }
+    }
+
     // MARK: - NSToolbarDelegate
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
             .toggleSidebar,
+            .ollamacSidebarActions,
             .sidebarTrackingSeparator,
             .ollamacModelPicker,
-            .flexibleSpace,
-            .ollamacManageModels,
-            .ollamacSettings
+            .flexibleSpace
         ]
     }
 
@@ -108,6 +127,33 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
         switch itemIdentifier {
+        case .ollamacSidebarActions:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Actions"
+            item.paletteLabel = "Actions"
+
+            let stack = NSStackView()
+            stack.orientation = .horizontal
+            stack.spacing = 2
+            stack.translatesAutoresizingMaskIntoConstraints = false
+
+            let modelsButton = makeSidebarToolbarButton(
+                symbolName: "square.stack.3d.up",
+                accessibilityLabel: "Manage Models",
+                toolTip: "Manage Models (⇧⌘M)",
+                action: #selector(toolbarModelsClicked(_:))
+            )
+            let settingsButton = makeSidebarToolbarButton(
+                symbolName: "gearshape",
+                accessibilityLabel: "Settings",
+                toolTip: "Settings (⌘,)",
+                action: #selector(toolbarSettingsClicked(_:))
+            )
+            stack.addArrangedSubview(modelsButton)
+            stack.addArrangedSubview(settingsButton)
+            item.view = stack
+            return item
+
         case .ollamacModelPicker:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = "Model"
@@ -128,31 +174,28 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             item.view = hosting
             return item
 
-        case .ollamacManageModels:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "Models"
-            item.paletteLabel = "Models"
-            item.toolTip = "Manage Models (⇧⌘M)"
-            item.isBordered = true
-            item.image = NSImage(systemSymbolName: "square.stack.3d.up", accessibilityDescription: "Manage Models")
-            item.target = self
-            item.action = #selector(toolbarModelsClicked(_:))
-            return item
-
-        case .ollamacSettings:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "Settings"
-            item.paletteLabel = "Settings"
-            item.toolTip = "Settings (⌘,)"
-            item.isBordered = true
-            item.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")
-            item.target = self
-            item.action = #selector(toolbarSettingsClicked(_:))
-            return item
-
         default:
             return nil
         }
+    }
+
+    private func makeSidebarToolbarButton(
+        symbolName: String,
+        accessibilityLabel: String,
+        toolTip: String,
+        action: Selector
+    ) -> NSButton {
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibilityLabel) ?? NSImage()
+        let btn = NSButton(image: img, target: self, action: action)
+        btn.bezelStyle = .texturedRounded
+        btn.isBordered = true
+        btn.toolTip = toolTip
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(equalToConstant: 28),
+            btn.heightAnchor.constraint(equalToConstant: 24)
+        ])
+        return btn
     }
 
     @objc private func toolbarModelsClicked(_ sender: Any?) {

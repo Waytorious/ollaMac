@@ -8,9 +8,7 @@ extension Notification.Name {
 }
 
 struct SidebarView: View {
-    @ObservedObject var processManager: OllamaProcessManager
     @ObservedObject var chatController: ChatController
-    let onOpenModels: () -> Void
 
     @State private var searchText: String = ""
     @State private var searchHits: [SearchHitRecord] = []
@@ -23,37 +21,6 @@ struct SidebarView: View {
 
     private var recentConversations: [ConversationRecord] {
         chatController.conversations.filter { !$0.pinned }
-    }
-
-    private var statusColor: Color {
-        switch processManager.state {
-        case .running:
-            return Color(NSColor.systemGreen)
-        case .starting:
-            return Color(NSColor.systemOrange)
-        case .failed:
-            return Color(NSColor.systemRed)
-        case .stopped:
-            return Color(NSColor.secondaryLabelColor)
-        }
-    }
-
-    private var statusText: String {
-        if let pull = chatController.pullState {
-            let pct = Int((pull.fractionCompleted * 100).rounded())
-            return pull.totalBytes > 0 ? "Downloading \(pull.modelName) (\(pct)%)" : "Downloading \(pull.modelName)…"
-        }
-        switch processManager.state {
-        case .running(_, let version, _):
-            let count = chatController.chatModels.count
-            return "Ollama \(version) · \(count) model\(count == 1 ? "" : "s")"
-        case .starting:
-            return "Starting Ollama…"
-        case .failed:
-            return "Ollama Offline"
-        case .stopped:
-            return "Ollama Stopped"
-        }
     }
 
     var body: some View {
@@ -126,31 +93,6 @@ struct SidebarView: View {
                     .padding(.vertical, 8)
                     .padding(.horizontal, 8)
                 }
-
-                Divider()
-                    .opacity(0.45)
-
-                Button(action: onOpenModels) {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(statusColor)
-                            .frame(width: 8, height: 8)
-                        Text(statusText)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(Color(NSColor.secondaryLabelColor))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer()
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 11))
-                            .foregroundColor(Color(NSColor.secondaryLabelColor))
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PlainButtonStyle())
-                .help("Manage Models (⌘M)")
             }
         }
         .onChange(of: searchText) { newValue in

@@ -6,6 +6,12 @@ import SwiftUI
 final class SplitViewController: NSSplitViewController {
     private let sidebarItem: NSSplitViewItem
     private let chatItem: NSSplitViewItem
+    private var collapseObservation: NSKeyValueObservation?
+    var onSidebarCollapsedChanged: ((Bool) -> Void)?
+
+    var isSidebarCollapsed: Bool {
+        sidebarItem.isCollapsed
+    }
 
     init(
         processManager: OllamaProcessManager,
@@ -16,11 +22,7 @@ final class SplitViewController: NSSplitViewController {
         onRestartOllama: @escaping () -> Void,
         onFocusSearch: @escaping () -> Void
     ) {
-        let sidebarRoot = SidebarView(
-            processManager: processManager,
-            chatController: chatController,
-            onOpenModels: onOpenModels
-        )
+        let sidebarRoot = SidebarView(chatController: chatController)
         let sidebarHost = NSHostingController(rootView: sidebarRoot)
         if #available(macOS 13.0, *) {
             sidebarHost.sizingOptions = []
@@ -65,6 +67,13 @@ final class SplitViewController: NSSplitViewController {
         splitView.dividerStyle = .thin
         addSplitViewItem(sidebarItem)
         addSplitViewItem(chatItem)
+
+        collapseObservation = sidebarItem.observe(\.isCollapsed, options: [.new]) { [weak self] _, change in
+            let collapsed = change.newValue ?? false
+            Task { @MainActor [weak self] in
+                self?.onSidebarCollapsedChanged?(collapsed)
+            }
+        }
     }
 
     override func toggleSidebar(_ sender: Any?) {
