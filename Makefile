@@ -18,8 +18,7 @@ universal:
 	./scripts/verify_binary.sh --universal
 
 dmg: universal
-	rm -f "dist/$(APP_NAME).dmg"
-	hdiutil create -volname "$(APP_NAME)" -srcfolder "dist/$(APP_NAME).app" -ov -format UDZO "dist/$(APP_NAME).dmg"
+	./scripts/create_dmg.sh
 
 clean:
 	rm -rf .build build dist

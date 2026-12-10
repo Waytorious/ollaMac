@@ -15,6 +15,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     private let chatController: ChatController
     private let onOpenModels: () -> Void
     private let onOpenSettings: () -> Void
+    private var sidebarActionsContainer: NSView?
+    private var sidebarActionsWidthConstraint: NSLayoutConstraint?
 
     init(
         processManager: OllamaProcessManager,
@@ -75,10 +77,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         window.setFrameAutosaveName("OllaMacMainWindow")
 
         splitVC.onSidebarCollapsedChanged = { [weak self] collapsed in
-            self?.updateSidebarToolbarActions(isCollapsed: collapsed)
+            self?.updateSidebarToolbarActions(isCollapsed: collapsed, animated: true)
         }
         if splitVC.isSidebarCollapsed {
-            updateSidebarToolbarActions(isCollapsed: true)
+            updateSidebarToolbarActions(isCollapsed: true, animated: false)
         }
     }
 
@@ -91,18 +93,38 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         splitViewController.toggleSidebar(nil)
     }
 
-    private func updateSidebarToolbarActions(isCollapsed: Bool) {
-        guard let toolbar = window?.toolbar else { return }
-        if isCollapsed {
-            if let idx = toolbar.items.firstIndex(where: { $0.itemIdentifier == .ollamacSidebarActions }) {
-                toolbar.removeItem(at: idx)
-            }
-        } else {
-            if !toolbar.items.contains(where: { $0.itemIdentifier == .ollamacSidebarActions }) {
-                let insertIdx = toolbar.items.firstIndex(where: { $0.itemIdentifier == .toggleSidebar }).map { $0 + 1 } ?? 0
-                toolbar.insertItem(withItemIdentifier: .ollamacSidebarActions, at: insertIdx)
-            }
+    private func updateSidebarToolbarActions(isCollapsed: Bool, animated: Bool) {
+        guard let container = sidebarActionsContainer,
+              let widthConstraint = sidebarActionsWidthConstraint else {
+            return
         }
+
+        let targetAlpha: CGFloat = isCollapsed ? 0.0 : 1.0
+        let targetWidth: CGFloat = isCollapsed ? 0.0 : 66.0
+
+        if !animated {
+            container.isHidden = isCollapsed
+            container.alphaValue = targetAlpha
+            widthConstraint.constant = targetWidth
+            return
+        }
+
+        if !isCollapsed {
+            container.isHidden = false
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.22
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            container.animator().alphaValue = targetAlpha
+            widthConstraint.animator().constant = targetWidth
+        }, completionHandler: { [weak self, weak container] in
+            Task { @MainActor in
+                if self?.splitViewController.isSidebarCollapsed == true {
+                    container?.isHidden = true
+                }
+            }
+        })
     }
 
     // MARK: - NSToolbarDelegate
@@ -132,6 +154,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             item.label = "Actions"
             item.paletteLabel = "Actions"
 
+            let container = NSView()
+            container.wantsLayer = true
+            container.layer?.masksToBounds = true
+            container.translatesAutoresizingMaskIntoConstraints = false
+
             let stack = NSStackView()
             stack.orientation = .horizontal
             stack.spacing = 2
@@ -151,7 +178,19 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             )
             stack.addArrangedSubview(modelsButton)
             stack.addArrangedSubview(settingsButton)
-            item.view = stack
+            container.addSubview(stack)
+
+            let widthConstraint = container.widthAnchor.constraint(equalToConstant: 66)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                widthConstraint,
+                container.heightAnchor.constraint(equalToConstant: 28)
+            ])
+
+            self.sidebarActionsContainer = container
+            self.sidebarActionsWidthConstraint = widthConstraint
+            item.view = container
             return item
 
         case .ollamacModelPicker:
@@ -185,15 +224,18 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         toolTip: String,
         action: Selector
     ) -> NSButton {
-        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibilityLabel) ?? NSImage()
+        let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular, scale: .medium)
+        let raw = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibilityLabel) ?? NSImage()
+        let img = raw.withSymbolConfiguration(cfg) ?? raw
         let btn = NSButton(image: img, target: self, action: action)
         btn.bezelStyle = .texturedRounded
         btn.isBordered = true
+        btn.imageScaling = .scaleNone
         btn.toolTip = toolTip
         btn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 28),
-            btn.heightAnchor.constraint(equalToConstant: 24)
+            btn.widthAnchor.constraint(equalToConstant: 32),
+            btn.heightAnchor.constraint(equalToConstant: 28)
         ])
         return btn
     }

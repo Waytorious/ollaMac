@@ -210,4 +210,65 @@ import Testing
         #expect(blocks[3].text == "e^{i\\pi} + 1 = 0")
         #expect(blocks[4].kind == .paragraph)
     }
+
+    @Test func largeTranscriptMarkdownAndStorePerformance() throws {
+        // 1. Parse a 50+ KB multi-section Markdown, code, and LaTeX math response incrementally.
+        let chunk = """
+        ## Section Analysis
+
+        Here is a summary paragraph with inline math $x^2 + y^2 = r^2$ and **highlighted** terms.
+
+        - First point with \\(\\int_0^1 x\\,dx = \\frac{1}{2}\\)
+        - Second point with `swift build`
+
+        ```swift
+        struct Sample { let value: Int }
+        ```
+
+        $$
+        f(x) = \\sum_{n=1}^{\\infty} \\frac{x^n}{n!}
+        $$
+
+        """
+        let repeated = String(repeating: chunk, count: 180)
+        #expect(repeated.utf8.count > 45_000)
+
+        let parseStart = DispatchTime.now().uptimeNanoseconds
+        let lexer = IncrementalMarkdownParser()
+        var idx = repeated.startIndex
+        while idx < repeated.endIndex {
+            let next = repeated.index(idx, offsetBy: 64, limitedBy: repeated.endIndex) ?? repeated.endIndex
+            lexer.append(String(repeated[idx..<next]))
+            idx = next
+        }
+        lexer.finish()
+        let parsedBlocks = lexer.blocks
+        let parseMs = Double(DispatchTime.now().uptimeNanoseconds - parseStart) / 1_000_000.0
+        #expect(parsedBlocks.count >= 720)
+        #expect(parseMs < 1500.0)
+
+        // 2. Insert and query 200 messages in SQLite + FTS5.
+        let store = try ChatStore(path: ":memory:")
+        let conv = ConversationRecord(id: "perf-conv", title: "Performance Check", modelName: "gemma3:4b")
+        try store.upsertConversation(conv)
+
+        let storeStart = DispatchTime.now().uptimeNanoseconds
+        for i in 0..<200 {
+            try store.insertMessage(MessageRecord(
+                id: "m-\(i)",
+                conversationId: "perf-conv",
+                role: i % 2 == 0 ? "user" : "assistant",
+                content: "Message turn \(i) discussing vector calculus and local inference throughput.",
+                modelName: "gemma3:4b",
+                sequence: Int64(i + 1)
+            ))
+        }
+        let fetched = try store.listMessages(conversationId: "perf-conv")
+        let searchHits = try store.search(query: "calculus", limit: 20)
+        let storeMs = Double(DispatchTime.now().uptimeNanoseconds - storeStart) / 1_000_000.0
+        #expect(fetched.count == 200)
+        #expect(searchHits.count == 1)
+        #expect(searchHits.first?.conversationId == "perf-conv")
+        #expect(storeMs < 2000.0)
+    }
 }
