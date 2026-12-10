@@ -183,8 +183,6 @@ public final class ChatController: ObservableObject {
             if let current = selectedConversationId,
                conversations.contains(where: { $0.id == current }) {
                 loadMessagesAndAttachments(for: current)
-            } else if let first = conversations.first {
-                selectConversation(id: first.id)
             } else {
                 selectedConversationId = nil
                 messages = []

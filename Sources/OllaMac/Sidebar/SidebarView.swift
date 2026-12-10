@@ -69,6 +69,9 @@ struct SidebarView: View {
 
                     Button(action: {
                         _ = chatController.createNewConversation()
+                        DispatchQueue.main.async {
+                            NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
+                        }
                     }) {
                         Image(systemName: "square.and.pencil")
                             .font(.system(size: 14, weight: .medium))

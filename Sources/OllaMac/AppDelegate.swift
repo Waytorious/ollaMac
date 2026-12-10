@@ -62,17 +62,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onFocusSearch: { NotificationCenter.default.post(name: .ollamacFocusSearch, object: nil) }
         )
         self.mainWindowController = mainWC
-        mainWC.showWindow(nil)
-        mainWC.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        showMainWindow()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow()
+        }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         stopOllamaOnce()
+    }
+
+    private func showMainWindow() {
+        mainWindowController?.showWindow(nil)
+        mainWindowController?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     // MARK: - Ollama Lifecycle
@@ -149,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openModelManager() {
+        showMainWindow()
         guard let parentWindow = mainWindowController?.window else { return }
         if let existing = modelManagerWindow {
             existing.makeKeyAndOrderFront(nil)
@@ -176,16 +188,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Menu Actions
 
+    @objc private func showMainWindowAction(_ sender: Any?) {
+        showMainWindow()
+    }
+
     @objc private func newChatAction(_ sender: Any?) {
+        showMainWindow()
         _ = chatController.createNewConversation()
-        NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
+        }
     }
 
     @objc private func focusSearchAction(_ sender: Any?) {
-        NotificationCenter.default.post(name: .ollamacFocusSearch, object: nil)
+        showMainWindow()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .ollamacFocusSearch, object: nil)
+        }
     }
 
     @objc private func toggleSidebarAction(_ sender: Any?) {
+        showMainWindow()
         mainWindowController?.toggleSidebar()
     }
 
@@ -326,6 +349,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let windowMenuItem = NSMenuItem()
         mainMenu.addItem(windowMenuItem)
         let windowMenu = NSMenu(title: "Window")
+        let mainWindowItem = NSMenuItem(title: "Main Window", action: #selector(showMainWindowAction(_:)), keyEquivalent: "0")
+        mainWindowItem.target = self
+        windowMenu.addItem(mainWindowItem)
+        windowMenu.addItem(NSMenuItem.separator())
         windowMenu.addItem(NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
         windowMenu.addItem(NSMenuItem(title: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: ""))
         windowMenu.addItem(NSMenuItem.separator())

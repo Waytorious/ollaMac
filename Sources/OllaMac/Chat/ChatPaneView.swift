@@ -31,21 +31,31 @@ struct ChatPaneView: View {
                 transcriptOrEmptyState
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                ComposerView(
-                    chatController: chatController,
-                    draftText: $draftText,
-                    stagedAttachments: $stagedAttachments,
-                    onAttachFiles: handleIncomingURLs,
-                    onPasteImageData: handlePastedImageData,
-                    onSend: sendDraft,
-                    onStop: { chatController.stopGenerating() }
-                )
-                .layoutPriority(1)
+                if shouldShowComposer {
+                    ComposerView(
+                        chatController: chatController,
+                        draftText: $draftText,
+                        stagedAttachments: $stagedAttachments,
+                        onAttachFiles: handleIncomingURLs,
+                        onPasteImageData: handlePastedImageData,
+                        onSend: sendDraft,
+                        onStop: { chatController.stopGenerating() }
+                    )
+                    .layoutPriority(1)
+                }
             }
         }
         .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
             handleDrop(providers: providers)
         }
+    }
+
+    private var shouldShowComposer: Bool {
+        guard chatController.selectedConversationId != nil else { return false }
+        if case .failed = processManager.state {
+            return false
+        }
+        return true
     }
 
     @ViewBuilder
@@ -90,7 +100,35 @@ struct ChatPaneView: View {
             }
 
         default:
-            if chatController.messages.isEmpty {
+            if chatController.selectedConversationId == nil {
+                centeredScrollContainer {
+                    VStack(spacing: 12) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 38))
+                            .foregroundColor(Color(NSColor.tertiaryLabelColor))
+                        Text(chatController.conversations.isEmpty ? "No Conversations" : "Select a Chat")
+                            .font(.system(size: 17, weight: .semibold))
+                        Text(
+                            chatController.conversations.isEmpty
+                                ? "Start a new chat to begin messaging."
+                                : "Choose a conversation from the sidebar or start a new chat."
+                        )
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 340)
+
+                        Button("New Chat") {
+                            _ = chatController.createNewConversation()
+                            DispatchQueue.main.async {
+                                NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(24)
+                }
+            } else if chatController.messages.isEmpty {
                 centeredScrollContainer {
                     VStack(spacing: 10) {
                         Image(systemName: "bubble.left.and.bubble.right")
@@ -253,6 +291,7 @@ struct ChatPaneView: View {
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        guard chatController.selectedConversationId != nil else { return false }
         var accepted = false
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             accepted = true
