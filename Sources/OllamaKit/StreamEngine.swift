@@ -141,6 +141,7 @@ public enum MarkdownBlockKind: Int, Equatable, Sendable {
     case orderedList = 6
     case horizontalRule = 7
     case thinking = 8
+    case mathBlock = 9
 }
 
 public struct MarkdownBlock: Identifiable, Equatable, Sendable {

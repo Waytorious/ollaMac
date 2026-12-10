@@ -1,5 +1,50 @@
 import Foundation
 
+public struct ReplyTarget: Equatable, Sendable {
+    public let messageId: String
+    public let senderLabel: String
+    public let excerpt: String
+    public let isPartialQuote: Bool
+
+    public init(messageId: String, senderLabel: String, excerpt: String, isPartialQuote: Bool) {
+        self.messageId = messageId
+        self.senderLabel = senderLabel
+        self.excerpt = excerpt
+        self.isPartialQuote = isPartialQuote
+    }
+
+    public static func make(from message: MessageRecord, quotedText: String? = nil) -> ReplyTarget {
+        let sender = message.role == "user"
+            ? "You"
+            : (message.modelName.isEmpty ? "Assistant" : message.modelName)
+
+        if let quotedText {
+            let trimmed = quotedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let capped = trimmed.count > 600 ? String(trimmed.prefix(599)) + "…" : trimmed
+                return ReplyTarget(
+                    messageId: message.id,
+                    senderLabel: sender,
+                    excerpt: capped,
+                    isPartialQuote: true
+                )
+            }
+        }
+
+        let singleLine = message.content
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = singleLine.isEmpty ? "Attachment" : singleLine
+        let capped = fallback.count > 240 ? String(fallback.prefix(239)) + "…" : fallback
+        return ReplyTarget(
+            messageId: message.id,
+            senderLabel: sender,
+            excerpt: capped,
+            isPartialQuote: false
+        )
+    }
+}
+
 public struct ModelPullState: Equatable, Sendable {
     public let modelName: String
     public let status: String
@@ -285,7 +330,11 @@ public final class ChatController: ObservableObject {
 
     // MARK: - Chat Streaming
 
-    public func sendMessage(text: String, attachments: [PreparedAttachment] = []) async {
+    public func sendMessage(
+        text: String,
+        attachments: [PreparedAttachment] = [],
+        replyTo: ReplyTarget? = nil
+    ) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         guard !isGenerating else { return }
@@ -325,6 +374,8 @@ public final class ChatController: ObservableObject {
             content: trimmed,
             thinking: "",
             modelName: activeModel,
+            replyToMessageId: replyTo?.messageId ?? "",
+            replyQuote: replyTo?.excerpt ?? "",
             createdAt: now,
             sequence: nextSeq
         )
@@ -358,12 +409,114 @@ public final class ChatController: ObservableObject {
             return
         }
 
-        var historyPayload = await buildChatHistory(
+        let historyPayload = await buildChatHistory(
             for: messages.dropLast(),
             currentMessageId: userMessage.id,
             currentAttachments: attachments
         )
+        await streamAssistantReply(
+            convId: convId,
+            activeModel: activeModel,
+            historyPayload: historyPayload,
+            assistantMessage: assistantMessage
+        )
+    }
 
+    public func regenerateResponse(forAssistantMessageId messageId: String) async {
+        guard !isGenerating else { return }
+        guard let convId = selectedConversationId,
+              let target = messages.first(where: { $0.id == messageId && $0.role == "assistant" }) else {
+            return
+        }
+
+        let activeModel = !selectedModelName.isEmpty
+            ? selectedModelName
+            : (!target.modelName.isEmpty ? target.modelName : defaultModelForNewConversation())
+        guard !activeModel.isEmpty else {
+            lastError = "No model selected."
+            return
+        }
+
+        let toDelete = messages.filter { $0.sequence >= target.sequence }
+        do {
+            for msg in toDelete {
+                try store.deleteMessage(id: msg.id)
+            }
+            let assistantMessage = MessageRecord(
+                conversationId: convId,
+                role: "assistant",
+                content: "",
+                thinking: "",
+                modelName: activeModel,
+                createdAt: Self.nowMs(),
+                sequence: target.sequence
+            )
+            try store.insertMessage(assistantMessage)
+            loadMessagesAndAttachments(for: convId)
+            conversations = try store.listConversations()
+
+            let historyPayload = await buildChatHistory(
+                for: messages.dropLast(),
+                currentMessageId: "",
+                currentAttachments: []
+            )
+            await streamAssistantReply(
+                convId: convId,
+                activeModel: activeModel,
+                historyPayload: historyPayload,
+                assistantMessage: assistantMessage
+            )
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func editAndResend(userMessageId: String, newText: String) async {
+        guard !isGenerating else { return }
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard let convId = selectedConversationId,
+              let target = messages.first(where: { $0.id == userMessageId && $0.role == "user" }) else {
+            return
+        }
+
+        let preservedReply: ReplyTarget?
+        if !target.replyQuote.isEmpty || !target.replyToMessageId.isEmpty {
+            let sender = messages.first(where: { $0.id == target.replyToMessageId })
+                .map { $0.role == "user" ? "You" : ($0.modelName.isEmpty ? "Assistant" : $0.modelName) }
+                ?? "Message"
+            preservedReply = ReplyTarget(
+                messageId: target.replyToMessageId,
+                senderLabel: sender,
+                excerpt: target.replyQuote,
+                isPartialQuote: true
+            )
+        } else {
+            preservedReply = nil
+        }
+
+        let toDelete = messages.filter { $0.sequence >= target.sequence }
+        do {
+            for msg in toDelete {
+                try store.deleteMessage(id: msg.id)
+            }
+            loadMessagesAndAttachments(for: convId)
+            conversations = try store.listConversations()
+        } catch {
+            lastError = error.localizedDescription
+            return
+        }
+
+        await sendMessage(text: trimmed, attachments: [], replyTo: preservedReply)
+    }
+
+    private func streamAssistantReply(
+        convId: String,
+        activeModel: String,
+        historyPayload initialPayload: [OllamaChatMessage],
+        assistantMessage: MessageRecord
+    ) async {
+        var historyPayload = initialPayload
         let genSettings = settingsStore.generation
         let trimmedSystem = genSettings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSystem.isEmpty {
@@ -521,9 +674,10 @@ public final class ChatController: ObservableObject {
         result.reserveCapacity(priorMessages.count)
 
         for msg in priorMessages {
+            let formattedText = Self.promptContent(for: msg)
             if msg.id == currentMessageId {
                 let payload = AttachmentProcessor.composePromptPayload(
-                    userText: msg.content,
+                    userText: formattedText,
                     attachments: currentAttachments
                 )
                 result.append(OllamaChatMessage(
@@ -536,13 +690,13 @@ public final class ChatController: ObservableObject {
 
             let attachedRecords = attachmentsByMessageId[msg.id] ?? []
             if attachedRecords.isEmpty {
-                result.append(OllamaChatMessage(role: msg.role, content: msg.content))
+                result.append(OllamaChatMessage(role: msg.role, content: formattedText))
                 continue
             }
 
             var textParts: [String] = []
-            if !msg.content.isEmpty {
-                textParts.append(msg.content)
+            if !formattedText.isEmpty {
+                textParts.append(formattedText)
             }
             var images: [String] = []
             for rec in attachedRecords {
@@ -568,6 +722,17 @@ public final class ChatController: ObservableObject {
         }
 
         return result
+    }
+
+    private static func promptContent(for msg: MessageRecord) -> String {
+        guard msg.role == "user" else { return msg.content }
+        let quote = msg.replyQuote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !quote.isEmpty else { return msg.content }
+        let body = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if body.isEmpty {
+            return "[Replying to previous message:\n> \(quote)]"
+        }
+        return "[Replying to previous message:\n> \(quote)]\n\n\(msg.content)"
     }
 
     private static func generateTitle(from text: String, attachments: [PreparedAttachment]) -> String {

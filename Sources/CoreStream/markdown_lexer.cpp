@@ -185,6 +185,71 @@ bool is_blank_line(std::string_view line) {
     return true;
 }
 
+std::string_view trim_ascii_ws(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+bool parse_math_single_line(std::string_view line, std::string_view &out_body) {
+    size_t i = 0;
+    while (i < line.size() && line[i] == ' ' && i < 3) {
+        i++;
+    }
+    std::string_view rest = trim_ascii_ws(line.substr(i));
+    if (rest.size() >= 4 && rest.substr(0, 2) == "$$" && rest.substr(rest.size() - 2) == "$$") {
+        std::string_view inner = trim_ascii_ws(rest.substr(2, rest.size() - 4));
+        if (!inner.empty()) {
+            out_body = inner;
+            return true;
+        }
+    }
+    if (rest.size() >= 4 && rest.substr(0, 2) == "\\[" && rest.substr(rest.size() - 2) == "\\]") {
+        std::string_view inner = trim_ascii_ws(rest.substr(2, rest.size() - 4));
+        if (!inner.empty()) {
+            out_body = inner;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool parse_math_open(std::string_view line, int &out_kind, std::string_view &out_first_line) {
+    size_t i = 0;
+    while (i < line.size() && line[i] == ' ' && i < 3) {
+        i++;
+    }
+    std::string_view rest = line.substr(i);
+    if (rest.size() >= 2 && rest[0] == '$' && rest[1] == '$') {
+        out_kind = 1;
+        out_first_line = trim_ascii_ws(rest.substr(2));
+        return true;
+    }
+    if (rest.size() >= 2 && rest[0] == '\\' && rest[1] == '[') {
+        out_kind = 2;
+        out_first_line = trim_ascii_ws(rest.substr(2));
+        return true;
+    }
+    return false;
+}
+
+bool is_math_close(std::string_view line, int delim_kind, std::string_view &out_before) {
+    std::string_view trimmed = trim_ascii_ws(line);
+    std::string_view closing = (delim_kind == 1) ? std::string_view("$$") : std::string_view("\\]");
+    if (trimmed.size() < closing.size()) {
+        return false;
+    }
+    if (trimmed.substr(trimmed.size() - closing.size()) == closing) {
+        out_before = trim_ascii_ws(trimmed.substr(0, trimmed.size() - closing.size()));
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 struct ollamac_md_lexer {
@@ -194,6 +259,8 @@ struct ollamac_md_lexer {
     bool in_fence = false;
     char fence_char = '`';
     size_t fence_len = 3;
+    bool in_math_block = false;
+    int math_delim_kind = 0;
 
     // Live line state for markdown body
     std::string line_buf;
@@ -219,6 +286,8 @@ struct ollamac_md_lexer {
         }
         open_block = false;
         in_fence = false;
+        in_math_block = false;
+        math_delim_kind = 0;
         open_native_thinking = false;
         live_block_index = static_cast<size_t>(-1);
         live_text_base_len = 0;
@@ -282,6 +351,33 @@ struct ollamac_md_lexer {
             return;
         }
 
+        if (in_math_block && open_block && !blocks.empty() && blocks.back().kind == OLLAMAC_MD_MATH_BLOCK) {
+            MdBlock &blk = blocks.back();
+            if (live_block_index != blocks.size() - 1) {
+                live_block_index = blocks.size() - 1;
+                live_text_base_len = blk.text.size();
+            }
+            std::string_view before_close;
+            if (is_math_close(line, math_delim_kind, before_close)) {
+                blk.text.resize(live_text_base_len);
+                if (!before_close.empty()) {
+                    if (live_text_base_len > 0) {
+                        blk.text.push_back('\n');
+                    }
+                    blk.text.append(before_close);
+                }
+                blk.version++;
+            } else {
+                blk.text.resize(live_text_base_len);
+                if (live_text_base_len > 0) {
+                    blk.text.push_back('\n');
+                }
+                blk.text.append(line);
+                blk.version++;
+            }
+            return;
+        }
+
         if (is_blank_line(line)) {
             return;
         }
@@ -289,6 +385,8 @@ struct ollamac_md_lexer {
         int h_level = 0;
         std::string_view h_body;
         std::string_view bq_body;
+        std::string_view math_body;
+        int m_kind = 0;
         char f_ch = '`';
         size_t f_len = 3;
         std::string f_lang;
@@ -301,6 +399,12 @@ struct ollamac_md_lexer {
             desired_kind = OLLAMAC_MD_CODE_BLOCK;
             display_text = "";
             desired_lang = std::move(f_lang);
+        } else if (parse_math_single_line(line, math_body)) {
+            desired_kind = OLLAMAC_MD_MATH_BLOCK;
+            display_text = math_body;
+        } else if (parse_math_open(line, m_kind, math_body)) {
+            desired_kind = OLLAMAC_MD_MATH_BLOCK;
+            display_text = math_body;
         } else if (is_horizontal_rule_line(line)) {
             desired_kind = OLLAMAC_MD_HORIZONTAL_RULE;
             display_text = "---";
@@ -397,8 +501,39 @@ struct ollamac_md_lexer {
             return;
         }
 
+        if (in_math_block && open_block && !blocks.empty() && blocks.back().kind == OLLAMAC_MD_MATH_BLOCK) {
+            std::string_view before_close;
+            MdBlock &blk = blocks.back();
+            if (live_block_index != blocks.size() - 1) {
+                live_block_index = blocks.size() - 1;
+                live_text_base_len = blk.text.size();
+            }
+            if (is_math_close(line, math_delim_kind, before_close)) {
+                blk.text.resize(live_text_base_len);
+                if (!before_close.empty()) {
+                    if (live_text_base_len > 0) {
+                        blk.text.push_back('\n');
+                    }
+                    blk.text.append(before_close);
+                    blk.version++;
+                }
+                finalize_open_block();
+            } else {
+                blk.text.resize(live_text_base_len);
+                if (live_text_base_len > 0) {
+                    blk.text.push_back('\n');
+                }
+                blk.text.append(line);
+                blk.version++;
+                live_block_index = static_cast<size_t>(-1);
+                live_text_base_len = 0;
+            }
+            line_buf.clear();
+            return;
+        }
+
         if (is_blank_line(line)) {
-            if (open_block && !blocks.empty() && blocks.back().kind != OLLAMAC_MD_CODE_BLOCK) {
+            if (open_block && !blocks.empty() && blocks.back().kind != OLLAMAC_MD_CODE_BLOCK && blocks.back().kind != OLLAMAC_MD_MATH_BLOCK) {
                 finalize_open_block();
             }
             line_buf.clear();
@@ -421,6 +556,23 @@ struct ollamac_md_lexer {
             live_text_base_len = 0;
             line_buf.clear();
             return;
+        }
+
+        std::string_view m_body;
+        int m_kind = 0;
+        if (!blocks.empty() && blocks.back().kind == OLLAMAC_MD_MATH_BLOCK) {
+            if (parse_math_single_line(line, m_body)) {
+                finalize_open_block();
+                line_buf.clear();
+                return;
+            } else if (parse_math_open(line, m_kind, m_body)) {
+                in_math_block = true;
+                math_delim_kind = m_kind;
+                live_block_index = static_cast<size_t>(-1);
+                live_text_base_len = 0;
+                line_buf.clear();
+                return;
+            }
         }
 
         if (!blocks.empty() &&
@@ -528,6 +680,8 @@ extern "C" void ollamac_md_reset(ollamac_md_lexer_t *lexer) {
     lexer->in_fence = false;
     lexer->fence_char = '`';
     lexer->fence_len = 3;
+    lexer->in_math_block = false;
+    lexer->math_delim_kind = 0;
     lexer->line_buf.clear();
     lexer->live_block_index = static_cast<size_t>(-1);
     lexer->live_text_base_len = 0;

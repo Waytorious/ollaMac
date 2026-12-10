@@ -36,6 +36,8 @@ public struct MessageRecord: Identifiable, Equatable, Sendable {
     public var content: String
     public var thinking: String
     public var modelName: String
+    public var replyToMessageId: String
+    public var replyQuote: String
     public var createdAt: Int64
     public var sequence: Int64
 
@@ -46,6 +48,8 @@ public struct MessageRecord: Identifiable, Equatable, Sendable {
         content: String,
         thinking: String = "",
         modelName: String = "",
+        replyToMessageId: String = "",
+        replyQuote: String = "",
         createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         sequence: Int64
     ) {
@@ -55,6 +59,8 @@ public struct MessageRecord: Identifiable, Equatable, Sendable {
         self.content = content
         self.thinking = thinking
         self.modelName = modelName
+        self.replyToMessageId = replyToMessageId
+        self.replyQuote = replyQuote
         self.createdAt = createdAt
         self.sequence = sequence
     }
@@ -288,17 +294,23 @@ public final class ChatStore: @unchecked Sendable {
             message.thinking,
             message.modelName
         ) { idPtr, convPtr, rolePtr, contentPtr, thinkingPtr, modelPtr in
-            var m = ollamac_message_t(
-                id: UnsafeMutablePointer(mutating: idPtr),
-                conversation_id: UnsafeMutablePointer(mutating: convPtr),
-                role: UnsafeMutablePointer(mutating: rolePtr),
-                content: UnsafeMutablePointer(mutating: contentPtr),
-                thinking: UnsafeMutablePointer(mutating: thinkingPtr),
-                model_name: UnsafeMutablePointer(mutating: modelPtr),
-                created_at: message.createdAt,
-                sequence: message.sequence
-            )
-            return ollamac_store_insert_message(handle, &m)
+            message.replyToMessageId.withCString { replyIdPtr in
+                message.replyQuote.withCString { replyQuotePtr in
+                    var m = ollamac_message_t(
+                        id: UnsafeMutablePointer(mutating: idPtr),
+                        conversation_id: UnsafeMutablePointer(mutating: convPtr),
+                        role: UnsafeMutablePointer(mutating: rolePtr),
+                        content: UnsafeMutablePointer(mutating: contentPtr),
+                        thinking: UnsafeMutablePointer(mutating: thinkingPtr),
+                        model_name: UnsafeMutablePointer(mutating: modelPtr),
+                        reply_to_message_id: UnsafeMutablePointer(mutating: replyIdPtr),
+                        reply_quote: UnsafeMutablePointer(mutating: replyQuotePtr),
+                        created_at: message.createdAt,
+                        sequence: message.sequence
+                    )
+                    return ollamac_store_insert_message(handle, &m)
+                }
+            }
         }
         if rc != 0 {
             throw ChatStoreError.operationFailed("Failed to insert message.")
@@ -347,6 +359,8 @@ public final class ChatStore: @unchecked Sendable {
                 content: String(cString: item.content),
                 thinking: String(cString: item.thinking),
                 modelName: String(cString: item.model_name),
+                replyToMessageId: String(cString: item.reply_to_message_id),
+                replyQuote: String(cString: item.reply_quote),
                 createdAt: item.created_at,
                 sequence: item.sequence
             )

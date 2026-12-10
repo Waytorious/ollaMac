@@ -310,6 +310,36 @@ struct OllamaKitTests {
         #expect(OllamaProcessManager.runningOllamaProcessCount() == 0)
     }
 
+    @Test func replyTargetFormattingAndSelectionQuote() {
+        let aiMsg = MessageRecord(
+            id: "ai-1",
+            conversationId: "conv-1",
+            role: "assistant",
+            content: "Line one.\nLine two with details.",
+            modelName: "gemma3:4b",
+            sequence: 1
+        )
+        let wholeReply = ReplyTarget.make(from: aiMsg)
+        #expect(wholeReply.messageId == "ai-1")
+        #expect(wholeReply.senderLabel == "gemma3:4b")
+        #expect(wholeReply.excerpt == "Line one. Line two with details.")
+        #expect(wholeReply.isPartialQuote == false)
+
+        let partial = ReplyTarget.make(from: aiMsg, quotedText: "  with details  ")
+        #expect(partial.excerpt == "with details")
+        #expect(partial.isPartialQuote == true)
+
+        let userMsg = MessageRecord(
+            id: "u-1",
+            conversationId: "conv-1",
+            role: "user",
+            content: "My question",
+            sequence: 2
+        )
+        let userReply = ReplyTarget.make(from: userMsg)
+        #expect(userReply.senderLabel == "You")
+    }
+
     // MARK: - Test Fixtures
 
     private func makeTempDir() throws -> URL {

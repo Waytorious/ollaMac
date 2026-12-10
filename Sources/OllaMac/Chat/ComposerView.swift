@@ -7,6 +7,8 @@ struct ComposerView: View {
     @ObservedObject var chatController: ChatController
     @Binding var draftText: String
     @Binding var stagedAttachments: [PreparedAttachment]
+    @Binding var replyTarget: ReplyTarget?
+    @Binding var editingMessage: MessageRecord?
     let onAttachFiles: ([URL]) -> Void
     let onPasteImageData: (Data) -> Void
     let onSend: () -> Void
@@ -19,6 +21,9 @@ struct ComposerView: View {
     }
 
     private var placeholderText: String {
+        if editingMessage != nil {
+            return "Edit message…"
+        }
         if let model = activeModel {
             return "Message \(model.displayName)…"
         }
@@ -27,6 +32,9 @@ struct ComposerView: View {
 
     private var canSend: Bool {
         let hasText = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if editingMessage != nil {
+            return !chatController.isGenerating && hasText
+        }
         let hasValidAttachments = !stagedAttachments.isEmpty && unsupportedStagedAttachments.isEmpty
         return !chatController.isGenerating && !chatController.selectedModelName.isEmpty && (hasText || hasValidAttachments) && unsupportedStagedAttachments.isEmpty
     }
@@ -42,6 +50,77 @@ struct ComposerView: View {
 
     var body: some View {
         VStack(spacing: 8) {
+            if let editMsg = editingMessage {
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.accentColor)
+                        .frame(width: 3, height: 28)
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Editing Message")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(Color.accentColor)
+                        Text(editMsg.content)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button(action: {
+                        editingMessage = nil
+                        draftText = ""
+                    }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    .help("Cancel Edit")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(NSColor.controlBackgroundColor).opacity(0.6))
+                )
+            } else if let reply = replyTarget {
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.accentColor)
+                        .frame(width: 3, height: 30)
+                    Image(systemName: reply.isPartialQuote ? "quote.bubble" : "arrowshape.turn.up.left")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(reply.isPartialQuote ? "Quoting \(reply.senderLabel)" : "Replying to \(reply.senderLabel)")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(Color.accentColor)
+                        Text(reply.excerpt)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button(action: {
+                        replyTarget = nil
+                    }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    .help("Cancel Reply")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(NSColor.controlBackgroundColor).opacity(0.6))
+                )
+            }
+
             if !unsupportedStagedAttachments.isEmpty, let firstBad = unsupportedStagedAttachments.first {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -74,10 +153,16 @@ struct ComposerView: View {
             if !stagedAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(stagedAttachments) { item in
+                        ForEach(Array(stagedAttachments.enumerated()), id: \.element.id) { idx, item in
                             StagedAttachmentChip(
                                 attachment: item,
                                 isUnsupported: unsupportedStagedAttachments.contains(where: { $0.id == item.id }),
+                                onPreview: {
+                                    QuickLookPreviewManager.shared.present(
+                                        urls: stagedAttachments.map(\.storageURL),
+                                        initialIndex: idx
+                                    )
+                                },
                                 onRemove: {
                                     stagedAttachments.removeAll { $0.id == item.id }
                                 }
@@ -91,13 +176,13 @@ struct ComposerView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 NativeMenuButton(
                     anchorEdge: .top,
-                    isDisabled: chatController.selectedModelName.isEmpty,
+                    isDisabled: chatController.selectedModelName.isEmpty || editingMessage != nil,
                     entries: attachMenuEntries
                 ) {
                     Image(systemName: "plus.circle.fill")
                         .font(.system(size: 25))
                         .foregroundColor(
-                            chatController.selectedModelName.isEmpty
+                            (chatController.selectedModelName.isEmpty || editingMessage != nil)
                                 ? Color(NSColor.tertiaryLabelColor)
                                 : Color(NSColor.secondaryLabelColor)
                         )
@@ -142,14 +227,14 @@ struct ComposerView: View {
                     .help("Stop Generating (⌘.)")
                 } else {
                     Button(action: onSend) {
-                        Image(systemName: "arrow.up.circle.fill")
+                        Image(systemName: editingMessage != nil ? "checkmark.circle.fill" : "arrow.up.circle.fill")
                             .font(.system(size: 26))
                             .foregroundColor(canSend ? Color.accentColor : Color(NSColor.tertiaryLabelColor))
                             .frame(width: 30, height: 34)
                     }
                     .buttonStyle(PlainButtonStyle())
                     .disabled(!canSend)
-                    .help("Send")
+                    .help(editingMessage != nil ? "Save & Resend" : "Send")
                 }
             }
         }
@@ -210,7 +295,10 @@ struct ComposerView: View {
 private struct StagedAttachmentChip: View {
     let attachment: PreparedAttachment
     let isUnsupported: Bool
+    let onPreview: () -> Void
     let onRemove: () -> Void
+
+    @State private var videoThumb: NSImage?
 
     var body: some View {
         HStack(spacing: 6) {
@@ -221,10 +309,24 @@ private struct StagedAttachmentChip: View {
                     .frame(width: 24, height: 24)
                     .clipped()
                     .cornerRadius(4)
+            } else if attachment.kind == .video {
+                if let thumb = videoThumb ?? AttachmentMediaHelper.shared.cachedVideoThumbnail(for: attachment.storageURL.path) {
+                    Image(nsImage: thumb)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 24, height: 24)
+                        .clipped()
+                        .cornerRadius(4)
+                } else {
+                    Image(systemName: "film")
+                        .font(.system(size: 13))
+                        .foregroundColor(isUnsupported ? Color(NSColor.systemOrange) : Color.accentColor)
+                }
             } else {
-                Image(systemName: attachment.kind == .video ? "film" : "doc.text")
-                    .font(.system(size: 13))
-                    .foregroundColor(isUnsupported ? Color(NSColor.systemOrange) : Color.accentColor)
+                Image(nsImage: AttachmentMediaHelper.shared.fileIcon(for: attachment.filename, path: attachment.storageURL.path))
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 18, height: 18)
             }
 
             Text(attachment.filename)
@@ -249,6 +351,14 @@ private struct StagedAttachmentChip: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(isUnsupported ? Color(NSColor.systemOrange) : AppTheme.hairline.opacity(0.5), lineWidth: 0.75)
         )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onPreview)
+        .onAppear {
+            if attachment.kind == .video && videoThumb == nil {
+                Task { @MainActor in
+                    videoThumb = await AttachmentMediaHelper.shared.loadVideoThumbnail(path: attachment.storageURL.path)
+                }
+            }
+        }
     }
 }
-

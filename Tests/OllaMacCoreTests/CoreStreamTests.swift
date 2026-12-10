@@ -177,4 +177,37 @@ import Testing
         #expect(blocks[1].isClosed == true)
         #expect(blocks[1].text == "Here is your answer.")
     }
+
+    @Test func displayMathBlocksStreamSingleAndMultiLineCleanly() {
+        let lexer = IncrementalMarkdownParser()
+        let stream = """
+        Consider the formula:
+
+        $$
+        x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}
+        $$
+
+        And Euler's identity:
+
+        \\[ e^{i\\pi} + 1 = 0 \\]
+
+        Done.
+        """
+        for byte in stream.utf8 {
+            lexer.append(String(decoding: [byte], as: UTF8.self))
+        }
+        lexer.finish()
+
+        let blocks = lexer.blocks
+        #expect(blocks.count == 5)
+        #expect(blocks[0].kind == .paragraph)
+        #expect(blocks[1].kind == .mathBlock)
+        #expect(blocks[1].isClosed == true)
+        #expect(blocks[1].text == "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}")
+        #expect(blocks[2].kind == .paragraph)
+        #expect(blocks[3].kind == .mathBlock)
+        #expect(blocks[3].isClosed == true)
+        #expect(blocks[3].text == "e^{i\\pi} + 1 = 0")
+        #expect(blocks[4].kind == .paragraph)
+    }
 }

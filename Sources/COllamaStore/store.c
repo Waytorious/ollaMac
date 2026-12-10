@@ -107,6 +107,35 @@ static void make_preview(const char *content, const char *thinking, char *out_bu
     out_buf[j] = '\0';
 }
 
+static int ensure_message_column(
+    sqlite3 *db,
+    const char *col_name,
+    const char *col_def,
+    char *err_buf,
+    size_t err_size
+) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA table_info(messages);", -1, &stmt, NULL) != SQLITE_OK) {
+        write_err(err_buf, err_size, sqlite3_errmsg(db));
+        return -1;
+    }
+    int found = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *name = sqlite3_column_text(stmt, 1);
+        if (name && strcmp((const char *)name, col_name) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (found) {
+        return 0;
+    }
+    char sql[256];
+    snprintf(sql, sizeof(sql), "ALTER TABLE messages ADD COLUMN %s %s;", col_name, col_def);
+    return exec_sql(db, sql, err_buf, err_size);
+}
+
 static int init_schema(sqlite3 *db, char *err_buf, size_t err_size) {
     if (exec_sql(db, "PRAGMA foreign_keys = ON;", err_buf, err_size) != 0) return -1;
     if (exec_sql(db, "PRAGMA busy_timeout = 5000;", err_buf, err_size) != 0) return -1;
@@ -130,6 +159,8 @@ static int init_schema(sqlite3 *db, char *err_buf, size_t err_size) {
         "    content TEXT NOT NULL DEFAULT '',"
         "    thinking TEXT NOT NULL DEFAULT '',"
         "    model_name TEXT NOT NULL DEFAULT '',"
+        "    reply_to_message_id TEXT NOT NULL DEFAULT '',"
+        "    reply_quote TEXT NOT NULL DEFAULT '',"
         "    created_at INTEGER NOT NULL,"
         "    sequence INTEGER NOT NULL"
         ");"
@@ -165,10 +196,12 @@ static int init_schema(sqlite3 *db, char *err_buf, size_t err_size) {
         "    conversation_id UNINDEXED,"
         "    content,"
         "    tokenize='unicode61'"
-        ");"
-        "PRAGMA user_version = 1;";
+        ");";
 
-    return exec_sql(db, kSchemaSQL, err_buf, err_size);
+    if (exec_sql(db, kSchemaSQL, err_buf, err_size) != 0) return -1;
+    if (ensure_message_column(db, "reply_to_message_id", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
+    if (ensure_message_column(db, "reply_quote", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
+    return exec_sql(db, "PRAGMA user_version = 2;", err_buf, err_size);
 }
 
 ollamac_store_t *ollamac_store_open(const char *db_path, char *err_buf, size_t err_size) {
@@ -483,8 +516,8 @@ int ollamac_store_insert_message(ollamac_store_t *store, const ollamac_message_t
     }
 
     static const char *ins_sql =
-        "INSERT INTO messages (id, conversation_id, role, content, thinking, model_name, created_at, sequence) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);";
+        "INSERT INTO messages (id, conversation_id, role, content, thinking, model_name, reply_to_message_id, reply_quote, created_at, sequence) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);";
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(store->db, ins_sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -499,8 +532,10 @@ int ollamac_store_insert_message(ollamac_store_t *store, const ollamac_message_t
     sqlite3_bind_text(stmt, 4, nonnull_str(msg->content), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 5, nonnull_str(msg->thinking), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 6, nonnull_str(msg->model_name), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 7, msg->created_at);
-    sqlite3_bind_int64(stmt, 8, msg->sequence);
+    sqlite3_bind_text(stmt, 7, nonnull_str(msg->reply_to_message_id), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, nonnull_str(msg->reply_quote), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 9, msg->created_at);
+    sqlite3_bind_int64(stmt, 10, msg->sequence);
 
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -719,7 +754,7 @@ int ollamac_store_list_messages(
     *out_count = 0;
 
     static const char *sql =
-        "SELECT id, conversation_id, role, content, thinking, model_name, created_at, sequence "
+        "SELECT id, conversation_id, role, content, thinking, model_name, reply_to_message_id, reply_quote, created_at, sequence "
         "FROM messages "
         "WHERE conversation_id = ?1 "
         "ORDER BY sequence ASC, created_at ASC;";
@@ -757,8 +792,10 @@ int ollamac_store_list_messages(
         m->content = dup_col_text(stmt, 3);
         m->thinking = dup_col_text(stmt, 4);
         m->model_name = dup_col_text(stmt, 5);
-        m->created_at = sqlite3_column_int64(stmt, 6);
-        m->sequence = sqlite3_column_int64(stmt, 7);
+        m->reply_to_message_id = dup_col_text(stmt, 6);
+        m->reply_quote = dup_col_text(stmt, 7);
+        m->created_at = sqlite3_column_int64(stmt, 8);
+        m->sequence = sqlite3_column_int64(stmt, 9);
     }
 
     sqlite3_finalize(stmt);
@@ -785,6 +822,8 @@ void ollamac_store_free_messages(ollamac_message_t *items, size_t count) {
         free(items[i].content);
         free(items[i].thinking);
         free(items[i].model_name);
+        free(items[i].reply_to_message_id);
+        free(items[i].reply_quote);
     }
     free(items);
 }

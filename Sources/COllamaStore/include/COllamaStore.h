@@ -30,6 +30,8 @@ typedef struct {
     char *content;
     char *thinking;
     char *model_name;
+    char *reply_to_message_id;
+    char *reply_quote;
     int64_t created_at;
     int64_t sequence;
 } ollamac_message_t;

@@ -14,6 +14,10 @@ struct ChatPaneView: View {
     @State private var draftText: String = ""
     @State private var stagedAttachments: [PreparedAttachment] = []
     @State private var attachmentNotice: String?
+    @State private var replyTarget: ReplyTarget?
+    @State private var editingMessage: MessageRecord?
+    @State private var isDropTargeted: Bool = false
+    @State private var highlightedMessageId: String?
 
     var body: some View {
         ZStack {
@@ -36,6 +40,8 @@ struct ChatPaneView: View {
                         chatController: chatController,
                         draftText: $draftText,
                         stagedAttachments: $stagedAttachments,
+                        replyTarget: $replyTarget,
+                        editingMessage: $editingMessage,
                         onAttachFiles: handleIncomingURLs,
                         onPasteImageData: handlePastedImageData,
                         onSend: sendDraft,
@@ -44,8 +50,18 @@ struct ChatPaneView: View {
                     .layoutPriority(1)
                 }
             }
+
+            if isDropTargeted && chatController.selectedConversationId != nil {
+                DropTargetOverlayView(
+                    supportsVision: chatController.selectedModel?.supportsImages ?? true
+                )
+            }
         }
-        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+        .onChange(of: chatController.selectedConversationId) { _ in
+            replyTarget = nil
+            editingMessage = nil
+        }
+        .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
     }
@@ -162,54 +178,105 @@ struct ChatPaneView: View {
     }
 
     private var transcriptScrollView: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(chatController.messages.enumerated()), id: \.element.id) { index, msg in
-                        if shouldShowTimestampDivider(at: index) {
-                            Text(Self.messageTimestampString(msg.createdAt))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 8)
+        GeometryReader { geo in
+            let maxBubbleWidth = min(580, max(240, geo.size.width - 150))
+            let lastAssistantId = chatController.messages.last(where: { $0.role == "assistant" })?.id
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(chatController.messages.enumerated()), id: \.element.id) { index, msg in
+                            if shouldShowTimestampDivider(at: index) {
+                                Text(Self.messageTimestampString(msg.createdAt))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .padding(.vertical, 8)
+                            }
+
+                            let isLastInGroup = isLastMessageInConsecutiveGroup(at: index)
+                            let isStreamingMsg = (msg.id == chatController.streamingMessageId)
+                            let refMsg = msg.replyToMessageId.isEmpty
+                                ? nil
+                                : chatController.messages.first(where: { $0.id == msg.replyToMessageId })
+
+                            MessageBubbleView(
+                                message: msg,
+                                attachments: chatController.attachmentsByMessageId[msg.id] ?? [],
+                                showTail: isLastInGroup,
+                                isStreaming: isStreamingMsg,
+                                isWaitingForFirstToken: isStreamingMsg && chatController.isWaitingForFirstToken,
+                                streamingBlocks: isStreamingMsg ? chatController.streamingBlocks : [],
+                                maxContentWidth: maxBubbleWidth,
+                                referencedMessage: refMsg,
+                                isHighlighted: highlightedMessageId == msg.id,
+                                isLastAssistantMessage: msg.id == lastAssistantId,
+                                onReply: { quoted in
+                                    editingMessage = nil
+                                    replyTarget = ReplyTarget.make(from: msg, quotedText: quoted)
+                                    DispatchQueue.main.async {
+                                        NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
+                                    }
+                                },
+                                onJumpToMessage: { targetId in
+                                    withAnimation(.easeInOut(duration: 0.25)) {
+                                        proxy.scrollTo(targetId, anchor: .center)
+                                    }
+                                    highlightedMessageId = targetId
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                                        if highlightedMessageId == targetId {
+                                            highlightedMessageId = nil
+                                        }
+                                    }
+                                },
+                                onQuickLookAttachments: { atts, clickedIdx in
+                                    let urls = atts.map { URL(fileURLWithPath: $0.storagePath) }
+                                    QuickLookPreviewManager.shared.present(urls: urls, initialIndex: clickedIdx)
+                                },
+                                onRegenerate: msg.role == "assistant" && !chatController.isGenerating
+                                    ? {
+                                        Task { @MainActor in
+                                            await chatController.regenerateResponse(forAssistantMessageId: msg.id)
+                                        }
+                                    }
+                                    : nil,
+                                onEditAndResend: msg.role == "user" && !chatController.isGenerating
+                                    ? {
+                                        replyTarget = nil
+                                        editingMessage = msg
+                                        draftText = msg.content
+                                        DispatchQueue.main.async {
+                                            NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
+                                        }
+                                    }
+                                    : nil,
+                                onDelete: {
+                                    chatController.deleteMessage(id: msg.id)
+                                }
+                            )
+                            .id(msg.id)
                         }
 
-                        let isLastInGroup = isLastMessageInConsecutiveGroup(at: index)
-                        let isStreamingMsg = (msg.id == chatController.streamingMessageId)
-
-                        MessageBubbleView(
-                            message: msg,
-                            attachments: chatController.attachmentsByMessageId[msg.id] ?? [],
-                            showTail: isLastInGroup,
-                            isStreaming: isStreamingMsg,
-                            isWaitingForFirstToken: isStreamingMsg && chatController.isWaitingForFirstToken,
-                            streamingBlocks: isStreamingMsg ? chatController.streamingBlocks : [],
-                            onDelete: {
-                                chatController.deleteMessage(id: msg.id)
-                            }
-                        )
-                        .id(msg.id)
+                        Color.clear
+                            .frame(height: 8)
+                            .id("transcript-bottom")
                     }
-
-                    Color.clear
-                        .frame(height: 8)
-                        .id("transcript-bottom")
+                    .padding(.horizontal, 18)
+                    .padding(.top, 12)
+                    .padding(.bottom, 6)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 12)
-                .padding(.bottom, 6)
-            }
-            .onChange(of: chatController.messages.count) { _ in
-                scrollToBottom(proxy: proxy, animated: true)
-            }
-            .onChange(of: chatController.streamingBlocks.count) { _ in
-                scrollToBottom(proxy: proxy, animated: false)
-            }
-            .onChange(of: chatController.streamingBlocks.last?.version) { _ in
-                scrollToBottom(proxy: proxy, animated: false)
-            }
-            .onChange(of: chatController.selectedConversationId) { _ in
-                scrollToBottom(proxy: proxy, animated: false)
+                .onChange(of: chatController.messages.count) { _ in
+                    scrollToBottom(proxy: proxy, animated: true)
+                }
+                .onChange(of: chatController.streamingBlocks.count) { _ in
+                    scrollToBottom(proxy: proxy, animated: false)
+                }
+                .onChange(of: chatController.streamingBlocks.last?.version) { _ in
+                    scrollToBottom(proxy: proxy, animated: false)
+                }
+                .onChange(of: chatController.selectedConversationId) { _ in
+                    scrollToBottom(proxy: proxy, animated: false)
+                }
             }
         }
     }
@@ -240,15 +307,30 @@ struct ChatPaneView: View {
     }
 
     private func sendDraft() {
+        if let editTarget = editingMessage {
+            let updatedText = draftText
+            guard !updatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return
+            }
+            editingMessage = nil
+            draftText = ""
+            Task { @MainActor in
+                await chatController.editAndResend(userMessageId: editTarget.id, newText: updatedText)
+            }
+            return
+        }
+
         let text = draftText
         let attachments = stagedAttachments
+        let reply = replyTarget
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {
             return
         }
         draftText = ""
         stagedAttachments = []
+        replyTarget = nil
         Task { @MainActor in
-            await chatController.sendMessage(text: text, attachments: attachments)
+            await chatController.sendMessage(text: text, attachments: attachments, replyTo: reply)
         }
     }
 
@@ -391,6 +473,36 @@ private struct ZeroModelsWelcomeView: View {
                 .font(.system(size: 12))
         }
         .padding(24)
+    }
+}
+
+private struct DropTargetOverlayView: View {
+    let supportsVision: Bool
+
+    var body: some View {
+        ZStack {
+            Color(NSColor.windowBackgroundColor).opacity(0.75)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                .foregroundColor(Color.accentColor)
+                .padding(20)
+
+            VStack(spacing: 10) {
+                Image(systemName: "arrow.down.doc")
+                    .font(.system(size: 36, weight: .medium))
+                    .foregroundColor(Color.accentColor)
+                Text("Drop Files to Attach")
+                    .font(.system(size: 16, weight: .semibold))
+                Text(
+                    supportsVision
+                        ? "Images, videos, PDFs, and code files are supported."
+                        : "Documents and code files are supported by this model."
+                )
+                .font(.system(size: 12.5))
+                .foregroundColor(.secondary)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 

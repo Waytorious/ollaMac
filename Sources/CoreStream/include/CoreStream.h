@@ -88,7 +88,8 @@ typedef enum {
     OLLAMAC_MD_BULLET_LIST = 5,
     OLLAMAC_MD_ORDERED_LIST = 6,
     OLLAMAC_MD_HORIZONTAL_RULE = 7,
-    OLLAMAC_MD_THINKING = 8
+    OLLAMAC_MD_THINKING = 8,
+    OLLAMAC_MD_MATH_BLOCK = 9
 } ollamac_md_block_kind_t;
 
 typedef struct {

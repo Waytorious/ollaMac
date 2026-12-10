@@ -1,5 +1,6 @@
 import AppKit
 import OllamaKit
+import Quartz
 import SwiftUI
 
 private extension NSToolbarItem.Identifier {
@@ -160,5 +161,19 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
     @objc private func toolbarSettingsClicked(_ sender: Any?) {
         onOpenSettings()
+    }
+
+    // MARK: - Quick Look Panel Control
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        true
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = QuickLookPreviewManager.shared
+        panel.delegate = QuickLookPreviewManager.shared
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
     }
 }

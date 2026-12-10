@@ -4,16 +4,21 @@ import SwiftUI
 
 struct MarkdownBlocksView: View {
     let blocks: [MarkdownBlock]
-    let textColor: Color
+    let maxContentWidth: CGFloat
     let isStreaming: Bool
+    let onQuoteSelection: ((String) -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let _ = colorScheme
         VStack(alignment: .leading, spacing: 8) {
             ForEach(blocks) { block in
                 MarkdownBlockItemView(
                     block: block,
-                    textColor: textColor,
-                    isStreaming: isStreaming && !block.isClosed
+                    maxContentWidth: maxContentWidth,
+                    isStreaming: isStreaming && !block.isClosed,
+                    onQuoteSelection: onQuoteSelection
                 )
             }
         }
@@ -22,62 +27,87 @@ struct MarkdownBlocksView: View {
 
 private struct MarkdownBlockItemView: View {
     let block: MarkdownBlock
-    let textColor: Color
+    let maxContentWidth: CGFloat
     let isStreaming: Bool
+    let onQuoteSelection: ((String) -> Void)?
 
     var body: some View {
         switch block.kind {
         case .thinking:
             ThinkingBlockView(text: block.text, isStreaming: isStreaming)
+
+        case .mathBlock:
+            DisplayMathBlockView(latex: block.text)
+
         case .heading:
-            InlineMarkdownParser.richText(block.text, size: headingSize, weight: .bold, color: textColor)
-                .fixedSize(horizontal: false, vertical: true)
-                .selectableTextIfAvailable()
+            SelectableRichText(
+                attributedString: InlineRichTextBuilder.build(block.text, size: headingSize, isBold: true),
+                maxWidth: maxContentWidth,
+                onQuoteSelection: onQuoteSelection
+            )
+
         case .codeBlock:
             CodeBlockView(language: block.language, code: block.text)
+
         case .blockquote:
             HStack(alignment: .top, spacing: 8) {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(Color.accentColor.opacity(0.75))
                     .frame(width: 3)
-                InlineMarkdownParser.richText(block.text, size: 13.5, weight: .regular, color: Color(NSColor.secondaryLabelColor))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .selectableTextIfAvailable()
+                SelectableRichText(
+                    attributedString: InlineRichTextBuilder.build(
+                        block.text,
+                        size: 13.5,
+                        color: .secondaryLabelColor
+                    ),
+                    maxWidth: max(80, maxContentWidth - 11),
+                    onQuoteSelection: onQuoteSelection
+                )
             }
             .padding(.vertical, 2)
+
         case .bulletList:
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(bulletItems.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .top, spacing: 7) {
                         Text("•")
                             .font(.system(size: 13.5, weight: .bold))
-                            .foregroundColor(textColor.opacity(0.75))
-                        InlineMarkdownParser.richText(item, size: 13.5, weight: .regular, color: textColor)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .selectableTextIfAvailable()
+                            .foregroundColor(Color(NSColor.labelColor).opacity(0.75))
+                        SelectableRichText(
+                            attributedString: InlineRichTextBuilder.build(item, size: 13.5),
+                            maxWidth: max(80, maxContentWidth - 16),
+                            onQuoteSelection: onQuoteSelection
+                        )
                     }
                 }
             }
+
         case .orderedList:
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(orderedItems.enumerated()), id: \.offset) { _, pair in
                     HStack(alignment: .top, spacing: 6) {
                         Text(pair.prefix)
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(textColor.opacity(0.75))
-                        InlineMarkdownParser.richText(pair.body, size: 13.5, weight: .regular, color: textColor)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .selectableTextIfAvailable()
+                            .foregroundColor(Color(NSColor.labelColor).opacity(0.75))
+                        SelectableRichText(
+                            attributedString: InlineRichTextBuilder.build(pair.body, size: 13.5),
+                            maxWidth: max(80, maxContentWidth - 26),
+                            onQuoteSelection: onQuoteSelection
+                        )
                     }
                 }
             }
+
         case .horizontalRule:
             Divider()
                 .padding(.vertical, 4)
+
         case .paragraph:
-            InlineMarkdownParser.richText(block.text, size: 13.5, weight: .regular, color: textColor)
-                .fixedSize(horizontal: false, vertical: true)
-                .selectableTextIfAvailable()
+            SelectableRichText(
+                attributedString: InlineRichTextBuilder.build(block.text, size: 13.5),
+                maxWidth: maxContentWidth,
+                onQuoteSelection: onQuoteSelection
+            )
         }
     }
 
@@ -220,76 +250,5 @@ private struct ThinkingBlockView: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(AppTheme.hairline.opacity(0.45), lineWidth: 0.5)
         )
-    }
-}
-
-/// Inline markdown renderer (`**bold**`, `*italic*`, `` `code` ``) using SwiftUI Text concatenation.
-private enum InlineMarkdownParser {
-    static func richText(
-        _ input: String,
-        size: CGFloat,
-        weight: Font.Weight,
-        color: Color
-    ) -> Text {
-        if input.isEmpty {
-            return Text("")
-        }
-        var result = Text("")
-        var idx = input.startIndex
-        var buffer = ""
-
-        func flushBuffer() {
-            guard !buffer.isEmpty else { return }
-            result = result + Text(buffer)
-                .font(.system(size: size, weight: weight))
-                .foregroundColor(color)
-            buffer.removeAll(keepingCapacity: true)
-        }
-
-        while idx < input.endIndex {
-            if input[idx] == "`" {
-                let afterTick = input.index(after: idx)
-                if let close = input[afterTick...].firstIndex(of: "`") {
-                    flushBuffer()
-                    let code = String(input[afterTick..<close])
-                    result = result + Text(code)
-                        .font(.system(size: max(11, size - 1), weight: weight, design: .monospaced))
-                        .foregroundColor(color)
-                    idx = input.index(after: close)
-                    continue
-                }
-            } else if input[idx...].hasPrefix("**") {
-                let afterOpen = input.index(idx, offsetBy: 2)
-                if let closeRange = input[afterOpen...].range(of: "**") {
-                    flushBuffer()
-                    let boldStr = String(input[afterOpen..<closeRange.lowerBound])
-                    result = result + Text(boldStr)
-                        .font(.system(size: size, weight: .bold))
-                        .foregroundColor(color)
-                    idx = closeRange.upperBound
-                    continue
-                }
-            } else if input[idx] == "*" {
-                let afterOpen = input.index(after: idx)
-                if let close = input[afterOpen...].firstIndex(of: "*") {
-                    let italicStr = String(input[afterOpen..<close])
-                    if !italicStr.isEmpty && !italicStr.hasPrefix(" ") {
-                        flushBuffer()
-                        result = result + Text(italicStr)
-                            .font(.system(size: size, weight: weight))
-                            .italic()
-                            .foregroundColor(color)
-                        idx = input.index(after: close)
-                        continue
-                    }
-                }
-            }
-
-            buffer.append(input[idx])
-            idx = input.index(after: idx)
-        }
-
-        flushBuffer()
-        return result
     }
 }

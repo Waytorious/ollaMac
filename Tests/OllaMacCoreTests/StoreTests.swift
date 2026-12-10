@@ -203,4 +203,41 @@ import Testing
         try reopened.deleteModelCapability(for: "qwen2.5-vl:7b")
         #expect(try reopened.modelCapability(for: "qwen2.5-vl:7b") == nil)
     }
+
+    @Test func replyMetadataPersistenceAndSchemaMigration() throws {
+        let store = try ChatStore(path: ":memory:")
+        try store.upsertConversation(ConversationRecord(
+            id: "c-reply",
+            title: "Reply Thread",
+            modelName: "gemma3:4b",
+            createdAt: 100,
+            updatedAt: 100
+        ))
+
+        try store.insertMessage(MessageRecord(
+            id: "msg-ai",
+            conversationId: "c-reply",
+            role: "assistant",
+            content: "The quadratic formula solves ax^2 + bx + c = 0.",
+            modelName: "gemma3:4b",
+            createdAt: 110,
+            sequence: 1
+        ))
+        try store.insertMessage(MessageRecord(
+            id: "msg-user",
+            conversationId: "c-reply",
+            role: "user",
+            content: "Can you derive it?",
+            modelName: "gemma3:4b",
+            replyToMessageId: "msg-ai",
+            replyQuote: "ax^2 + bx + c = 0",
+            createdAt: 120,
+            sequence: 2
+        ))
+
+        let msgs = try store.listMessages(conversationId: "c-reply")
+        #expect(msgs.count == 2)
+        #expect(msgs[1].replyToMessageId == "msg-ai")
+        #expect(msgs[1].replyQuote == "ax^2 + bx + c = 0")
+    }
 }
