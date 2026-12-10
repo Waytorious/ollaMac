@@ -104,7 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func stopOllamaOnce() {
         guard !didStop else { return }
         didStop = true
-        chatController.stopGenerating()
+        chatController.stopAllGenerations()
         chatController.cancelPull()
         processManager.stop()
     }

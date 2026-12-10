@@ -113,11 +113,38 @@ public final class ChatController: ObservableObject {
     @Published public private(set) var runningModels: [RunningModelInfo] = []
     @Published public var selectedModelName: String = ""
 
-    @Published public private(set) var isGenerating: Bool = false
+    @Published public private(set) var generatingConversationIds: Set<String> = []
 
-    /// Isolated observable state updated up to 120 Hz during token generation so
-    /// unrelated views (sidebar, toolbar, composer, older messages) never re-render per token.
-    public let streamingState = StreamingSessionState()
+    public func isGenerating(conversationId: String?) -> Bool {
+        guard let conversationId else { return false }
+        return generatingConversationIds.contains(conversationId)
+    }
+
+    public var isGenerating: Bool {
+        isGenerating(conversationId: selectedConversationId)
+    }
+
+    public var hasAnyActiveGeneration: Bool {
+        !generatingConversationIds.isEmpty
+    }
+
+    /// Per-conversation isolated observable state updated up to 120 Hz during token generation so
+    /// unrelated views (sidebar, toolbar, composer, older messages, other chats) never re-render per token.
+    private var streamingStates: [String: StreamingSessionState] = [:]
+    private let idleStreamingState = StreamingSessionState()
+
+    public func streamingState(for conversationId: String?) -> StreamingSessionState {
+        guard let conversationId else { return idleStreamingState }
+        return streamingStates[conversationId] ?? idleStreamingState
+    }
+
+    public var streamingState: StreamingSessionState {
+        streamingState(for: selectedConversationId)
+    }
+
+    public func streamingMessageId(for conversationId: String) -> String? {
+        streamingStates[conversationId]?.messageId
+    }
 
     public var isWaitingForFirstToken: Bool { streamingState.isWaitingForFirstToken }
     public var streamingMessageId: String? { streamingState.messageId }
@@ -132,7 +159,8 @@ public final class ChatController: ObservableObject {
     public let attachmentProcessor: AttachmentProcessor
     public let settingsStore: OllamaSettingsStore
 
-    private var generationTask: Task<Void, Never>?
+    private var generationTasks: [String: Task<Void, Never>] = [:]
+    private var generationRunIds: [String: UUID] = [:]
     private var pullTask: Task<Void, Never>?
 
     public init(
@@ -374,9 +402,12 @@ public final class ChatController: ObservableObject {
     }
 
     public func deleteConversation(id: String) {
-        if isGenerating, selectedConversationId == id {
-            stopGenerating()
+        if isGenerating(conversationId: id) {
+            stopGenerating(conversationId: id)
         }
+        streamingStates.removeValue(forKey: id)
+        generationRunIds.removeValue(forKey: id)
+        generatingConversationIds.remove(id)
         do {
             try store.deleteConversation(id: id)
             if selectedConversationId == id {
@@ -390,6 +421,9 @@ public final class ChatController: ObservableObject {
 
     public func deleteMessage(id: String) {
         guard let convId = selectedConversationId else { return }
+        if streamingStates[convId]?.messageId == id {
+            stopGenerating(conversationId: convId)
+        }
         do {
             try store.deleteMessage(id: id)
             loadMessagesAndAttachments(for: convId)
@@ -453,16 +487,21 @@ public final class ChatController: ObservableObject {
     public func sendMessage(
         text: String,
         attachments: [PreparedAttachment] = [],
-        replyTo: ReplyTarget? = nil
+        replyTo: ReplyTarget? = nil,
+        conversationId: String? = nil
     ) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-        guard !isGenerating else { return }
 
         let activeModel = selectedModelName.isEmpty ? defaultModelForNewConversation() : selectedModelName
         guard !activeModel.isEmpty else {
             lastError = "No model selected. Download a model to start chatting."
             return
+        }
+
+        let targetId = conversationId ?? selectedConversationId
+        if let targetId {
+            guard !isGenerating(conversationId: targetId) else { return }
         }
 
         if let modelInfo = models.first(where: { $0.name == activeModel }) {
@@ -475,19 +514,26 @@ public final class ChatController: ObservableObject {
         }
 
         let convId: String
+        let priorMessages: [MessageRecord]
         let isFirstTurn: Bool
-        if let existing = selectedConversationId,
+        if let existing = targetId,
            conversations.contains(where: { $0.id == existing }) {
             convId = existing
-            isFirstTurn = messages.isEmpty
+            priorMessages = (selectedConversationId == convId)
+                ? messages
+                : ((try? store.listMessages(conversationId: convId)) ?? [])
+            isFirstTurn = priorMessages.isEmpty
         } else {
             let created = createNewConversation(modelName: activeModel)
             convId = created.id
+            priorMessages = []
             isFirstTurn = true
         }
 
+        guard !isGenerating(conversationId: convId) else { return }
+
         let now = Self.nowMs()
-        let nextSeq = (messages.last?.sequence ?? 0) + 1
+        let nextSeq = (priorMessages.last?.sequence ?? 0) + 1
         let userMessage = MessageRecord(
             conversationId: convId,
             role: "user",
@@ -522,15 +568,19 @@ public final class ChatController: ObservableObject {
                 try store.updateConversation(id: convId, modelName: activeModel, updatedAt: now)
             }
             try store.insertMessage(assistantMessage)
-            loadMessagesAndAttachments(for: convId)
+            if selectedConversationId == convId {
+                loadMessagesAndAttachments(for: convId)
+            }
             conversations = try store.listConversations()
         } catch {
             lastError = error.localizedDescription
             return
         }
 
+        let convMessages = (try? store.listMessages(conversationId: convId)) ?? []
         let historyPayload = await buildChatHistory(
-            for: messages.dropLast(),
+            for: convMessages.dropLast(),
+            conversationId: convId,
             currentMessageId: userMessage.id,
             currentAttachments: attachments
         )
@@ -543,8 +593,8 @@ public final class ChatController: ObservableObject {
     }
 
     public func regenerateResponse(forAssistantMessageId messageId: String) async {
-        guard !isGenerating else { return }
         guard let convId = selectedConversationId,
+              !isGenerating(conversationId: convId),
               let target = messages.first(where: { $0.id == messageId && $0.role == "assistant" }) else {
             return
         }
@@ -572,11 +622,15 @@ public final class ChatController: ObservableObject {
                 sequence: target.sequence
             )
             try store.insertMessage(assistantMessage)
-            loadMessagesAndAttachments(for: convId)
+            if selectedConversationId == convId {
+                loadMessagesAndAttachments(for: convId)
+            }
             conversations = try store.listConversations()
 
+            let convMessages = (try? store.listMessages(conversationId: convId)) ?? []
             let historyPayload = await buildChatHistory(
-                for: messages.dropLast(),
+                for: convMessages.dropLast(),
+                conversationId: convId,
                 currentMessageId: "",
                 currentAttachments: []
             )
@@ -592,10 +646,10 @@ public final class ChatController: ObservableObject {
     }
 
     public func editAndResend(userMessageId: String, newText: String) async {
-        guard !isGenerating else { return }
         let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard let convId = selectedConversationId,
+              !isGenerating(conversationId: convId),
               let target = messages.first(where: { $0.id == userMessageId && $0.role == "user" }) else {
             return
         }
@@ -620,14 +674,16 @@ public final class ChatController: ObservableObject {
             for msg in toDelete {
                 try store.deleteMessage(id: msg.id)
             }
-            loadMessagesAndAttachments(for: convId)
+            if selectedConversationId == convId {
+                loadMessagesAndAttachments(for: convId)
+            }
             conversations = try store.listConversations()
         } catch {
             lastError = error.localizedDescription
             return
         }
 
-        await sendMessage(text: trimmed, attachments: [], replyTo: preservedReply)
+        await sendMessage(text: trimmed, attachments: [], replyTo: preservedReply, conversationId: convId)
     }
 
     private func streamAssistantReply(
@@ -643,17 +699,24 @@ public final class ChatController: ObservableObject {
             historyPayload.insert(OllamaChatMessage(role: "system", content: trimmedSystem), at: 0)
         }
 
-        isGenerating = true
-        streamingState.isWaitingForFirstToken = true
-        streamingState.messageId = assistantMessage.id
-        streamingState.blocks = []
-        streamingState.thinking = ""
+        let sessionState = StreamingSessionState()
+        sessionState.isWaitingForFirstToken = true
+        sessionState.messageId = assistantMessage.id
+        sessionState.blocks = []
+        sessionState.thinking = ""
+
+        let runId = UUID()
+        streamingStates[convId] = sessionState
+        generationRunIds[convId] = runId
+        generatingConversationIds.insert(convId)
         lastError = nil
 
+        let modelSupportsThinking = models.first(where: { $0.name == activeModel })?.capabilities.supportsThinking
+            ?? activeCapabilities.supportsThinking
         let thinkParam: Bool?
         switch genSettings.thinking {
         case .auto:
-            thinkParam = activeCapabilities.supportsThinking ? true : nil
+            thinkParam = modelSupportsThinking ? true : nil
         case .on:
             thinkParam = true
         case .off:
@@ -668,6 +731,7 @@ public final class ChatController: ObservableObject {
             var accumulatedContent = ""
             var accumulatedThinking = ""
             var lastPublishTime = DispatchTime.now().uptimeNanoseconds
+            var didPublishFirstToken = false
             let throttleIntervalNs: UInt64 = 8_000_000 // ~120 Hz ProMotion cap
 
             do {
@@ -680,21 +744,27 @@ public final class ChatController: ObservableObject {
                 ) {
                     if Task.isCancelled { break }
                     if case .chatDelta(let contentDelta, let thinkingDelta, let done, _, _, _) = event {
+                        var receivedDelta = false
                         if !thinkingDelta.isEmpty {
-                            self.streamingState.isWaitingForFirstToken = false
+                            sessionState.isWaitingForFirstToken = false
                             accumulatedThinking.append(thinkingDelta)
                             mdParser.appendThinking(thinkingDelta)
+                            receivedDelta = true
                         }
                         if !contentDelta.isEmpty {
-                            self.streamingState.isWaitingForFirstToken = false
+                            sessionState.isWaitingForFirstToken = false
                             accumulatedContent.append(contentDelta)
                             mdParser.append(contentDelta)
+                            receivedDelta = true
                         }
 
                         let nowNs = DispatchTime.now().uptimeNanoseconds
-                        if done || nowNs - lastPublishTime >= throttleIntervalNs {
-                            self.streamingState.thinking = accumulatedThinking
-                            self.streamingState.blocks = mdParser.blocks
+                        if done || (!didPublishFirstToken && receivedDelta) || (nowNs - lastPublishTime >= throttleIntervalNs) {
+                            sessionState.thinking = accumulatedThinking
+                            sessionState.blocks = mdParser.blocks
+                            if receivedDelta {
+                                didPublishFirstToken = true
+                            }
                             lastPublishTime = nowNs
                         }
                     }
@@ -707,8 +777,8 @@ public final class ChatController: ObservableObject {
 
             mdParser.finish()
             let finalBlocks = mdParser.blocks
-            self.streamingState.blocks = finalBlocks
-            self.streamingState.thinking = accumulatedThinking
+            sessionState.blocks = finalBlocks
+            sessionState.thinking = accumulatedThinking
 
             // Extract thinking from <think>...</think> blocks if model emitted inline tags.
             var persistedThinking = accumulatedThinking
@@ -727,23 +797,41 @@ public final class ChatController: ObservableObject {
                 thinking: persistedThinking,
                 updatedAt: Self.nowMs()
             )
-            self.isGenerating = false
-            self.streamingState.isWaitingForFirstToken = false
-            self.streamingState.messageId = nil
-            self.loadMessagesAndAttachments(for: convId)
+
+            sessionState.isWaitingForFirstToken = false
+            sessionState.messageId = nil
+
+            if self.generationRunIds[convId] == runId {
+                self.generationTasks.removeValue(forKey: convId)
+                self.generationRunIds.removeValue(forKey: convId)
+                self.streamingStates.removeValue(forKey: convId)
+                self.generatingConversationIds.remove(convId)
+            }
+
+            if self.selectedConversationId == convId {
+                self.loadMessagesAndAttachments(for: convId)
+            }
             if let updatedConvs = try? self.store.listConversations() {
                 self.conversations = updatedConvs
             }
             await self.refreshRunningModels()
         }
 
-        generationTask = task
+        generationTasks[convId] = task
         await task.value
     }
 
-    public func stopGenerating() {
-        generationTask?.cancel()
-        generationTask = nil
+    public func stopGenerating(conversationId: String? = nil) {
+        guard let targetId = conversationId ?? selectedConversationId else { return }
+        generationTasks[targetId]?.cancel()
+        generationTasks.removeValue(forKey: targetId)
+    }
+
+    public func stopAllGenerations() {
+        for task in generationTasks.values {
+            task.cancel()
+        }
+        generationTasks.removeAll()
     }
 
     // MARK: - Private Helpers
@@ -787,9 +875,22 @@ public final class ChatController: ObservableObject {
 
     private func buildChatHistory(
         for priorMessages: ArraySlice<MessageRecord>,
+        conversationId: String,
         currentMessageId: String,
         currentAttachments: [PreparedAttachment]
     ) async -> [OllamaChatMessage] {
+        let groupedAttachments: [String: [AttachmentRecord]]
+        if selectedConversationId == conversationId {
+            groupedAttachments = attachmentsByMessageId
+        } else {
+            let list = (try? store.listAttachments(conversationId: conversationId)) ?? []
+            var grouped: [String: [AttachmentRecord]] = [:]
+            for item in list {
+                grouped[item.messageId, default: []].append(item)
+            }
+            groupedAttachments = grouped
+        }
+
         var result: [OllamaChatMessage] = []
         result.reserveCapacity(priorMessages.count)
 
@@ -808,7 +909,7 @@ public final class ChatController: ObservableObject {
                 continue
             }
 
-            let attachedRecords = attachmentsByMessageId[msg.id] ?? []
+            let attachedRecords = groupedAttachments[msg.id] ?? []
             if attachedRecords.isEmpty {
                 result.append(OllamaChatMessage(role: msg.role, content: formattedText))
                 continue

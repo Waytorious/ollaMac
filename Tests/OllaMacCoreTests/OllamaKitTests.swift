@@ -446,6 +446,97 @@ struct OllamaKitTests {
         #expect(idle.formattedSpeedAndETA == nil)
     }
 
+    @Test func backgroundGenerationContinuesAcrossConversationSwitch() async throws {
+        let server = try LoopbackMockHTTPServer()
+        defer { server.stop() }
+
+        server.enqueueResponse(chunks: [
+            "{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"thinking\":\"Step 1 \"},\"done\":false}\n",
+            "{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Alpha \"},\"done\":false}\n",
+            "{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Omega\"},\"done\":true}\n"
+        ], delayBetweenChunksMs: 80)
+
+        server.enqueueResponse(chunks: [
+            "{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Beta \"},\"done\":false}\n",
+            "{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Reply\"},\"done\":true}\n"
+        ], delayBetweenChunksMs: 20)
+
+        let store = try ChatStore(path: ":memory:")
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:\(server.port)")!)
+        let suiteName = "ollamac.test.\(UUID().uuidString)"
+
+        let (controller, convA, convB) = await MainActor.run {
+            let defaults = UserDefaults(suiteName: suiteName)!
+            let settingsStore = OllamaSettingsStore(defaults: defaults)
+            let ctrl = ChatController(store: store, client: client, settingsStore: settingsStore)
+            ctrl.selectedModelName = "test-model"
+            let a = ctrl.createNewConversation(modelName: "test-model")
+            let b = ctrl.createNewConversation(modelName: "test-model")
+            ctrl.selectConversation(id: a.id)
+            return (ctrl, a, b)
+        }
+
+        let taskA = Task { @MainActor in
+            await controller.sendMessage(text: "Question A")
+        }
+
+        // Wait until Conversation A enters active generation.
+        for _ in 0..<100 {
+            let active = await MainActor.run { controller.isGenerating(conversationId: convA.id) }
+            if active { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let isAGeneratingOnSwitch = await MainActor.run { () -> (Bool, Bool, Bool) in
+            controller.selectConversation(id: convB.id)
+            return (
+                controller.isGenerating(conversationId: convA.id),
+                controller.isGenerating(conversationId: convB.id),
+                controller.isGenerating
+            )
+        }
+        #expect(isAGeneratingOnSwitch.0 == true)
+        #expect(isAGeneratingOnSwitch.1 == false)
+        #expect(isAGeneratingOnSwitch.2 == false)
+
+        // Start generating in Conversation B while Conversation A finishes in the background.
+        let taskB = Task { @MainActor in
+            await controller.sendMessage(text: "Question B")
+        }
+
+        await taskA.value
+        await taskB.value
+
+        let stateWhileOnB = await MainActor.run {
+            (
+                controller.selectedConversationId,
+                controller.messages,
+                controller.hasAnyActiveGeneration
+            )
+        }
+        #expect(stateWhileOnB.0 == convB.id)
+        #expect(stateWhileOnB.1.count == 2)
+        #expect(stateWhileOnB.1.first?.content == "Question B")
+        #expect(stateWhileOnB.1.last?.content == "Beta Reply")
+        #expect(stateWhileOnB.2 == false)
+
+        let persistedA = try store.listMessages(conversationId: convA.id)
+        #expect(persistedA.count == 2)
+        #expect(persistedA.last?.content == "Alpha Omega")
+        #expect(persistedA.last?.thinking == "Step 1 ")
+
+        let persistedB = try store.listMessages(conversationId: convB.id)
+        #expect(persistedB.count == 2)
+        #expect(persistedB.last?.content == "Beta Reply")
+
+        let messagesBackOnA = await MainActor.run { () -> [MessageRecord] in
+            controller.selectConversation(id: convA.id)
+            return controller.messages
+        }
+        #expect(messagesBackOnA.count == 2)
+        #expect(messagesBackOnA.last?.content == "Alpha Omega")
+    }
+
     // MARK: - Test Fixtures
 
     private func makeTempDir() throws -> URL {

@@ -193,9 +193,7 @@ private struct StreamingAssistantContentView: View {
     let maxContentWidth: CGFloat
 
     var body: some View {
-        if streamingState.isWaitingForFirstToken && streamingState.blocks.isEmpty {
-            TypingIndicatorView()
-        } else if !streamingState.blocks.isEmpty {
+        if !streamingState.blocks.isEmpty {
             MarkdownBlocksView(
                 messageId: messageId,
                 blocks: streamingState.blocks,
@@ -210,6 +208,8 @@ private struct StreamingAssistantContentView: View {
                 ChatBubbleShape(isOutgoing: false, showTail: showTail)
                     .fill(AppTheme.incomingBubble)
             )
+        } else {
+            TypingIndicatorView()
         }
     }
 }

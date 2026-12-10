@@ -213,6 +213,7 @@ struct SidebarView: View {
         return ConversationRowView(
             conversation: conv,
             isSelected: isSelected,
+            isGenerating: chatController.isGenerating(conversationId: conv.id),
             timestampText: Self.formatRelativeTimestamp(conv.updatedAt),
             onSelect: {
                 chatController.selectConversation(id: conv.id)
@@ -252,6 +253,7 @@ struct SidebarView: View {
 private struct ConversationRowView: View {
     let conversation: ConversationRecord
     let isSelected: Bool
+    let isGenerating: Bool
     let timestampText: String
     let onSelect: () -> Void
     let onTogglePin: () -> Void
@@ -295,6 +297,12 @@ private struct ConversationRowView: View {
                             .foregroundColor(isSelected ? .white : Color(NSColor.labelColor))
                             .lineLimit(1)
                         Spacer()
+                        if isGenerating {
+                            ProgressView()
+                                .scaleEffect(0.45)
+                                .frame(width: 12, height: 12)
+                                .help("Generating response…")
+                        }
                         Text(timestampText)
                             .font(.system(size: 11))
                             .foregroundColor(isSelected ? Color.white.opacity(0.85) : Color(NSColor.secondaryLabelColor))

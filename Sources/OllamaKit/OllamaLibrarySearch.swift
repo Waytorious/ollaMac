@@ -182,7 +182,7 @@ public enum OllamaLibrarySearch {
 
     private static func fetchHTML(url: URL) async throws -> String {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        request.setValue("OllaMac/0.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("OllaMac/1.0", forHTTPHeaderField: "User-Agent")
 
         return try await withCheckedThrowingContinuation { continuation in
             let task = URLSession.shared.dataTask(with: request) { data, response, error in

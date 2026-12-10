@@ -55,7 +55,7 @@ struct ChatPaneView: View {
                                 await chatController.editAndResend(userMessageId: editTarget.id, newText: updatedText)
                             }
                         },
-                        onStop: { chatController.stopGenerating() }
+                        onStop: { chatController.stopGenerating(conversationId: chatController.selectedConversationId) }
                     )
                     .layoutPriority(1)
                 }
@@ -192,7 +192,10 @@ struct ChatPaneView: View {
             let rawWidth = min(580, max(240, geo.size.width - 150))
             let maxBubbleWidth = floor(rawWidth / 8.0) * 8.0
             let lastAssistantId = chatController.messages.last(where: { $0.role == "assistant" })?.id
-            let activeStreamingId = chatController.streamingState.messageId
+            let activeConvId = chatController.selectedConversationId
+            let activeStreamingState = chatController.streamingState(for: activeConvId)
+            let isCurrentChatGenerating = chatController.isGenerating(conversationId: activeConvId)
+            let activeStreamingId = activeStreamingState.messageId
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -217,7 +220,7 @@ struct ChatPaneView: View {
                                 attachments: chatController.attachmentsByMessageId[msg.id] ?? [],
                                 showTail: isLastInGroup,
                                 isStreaming: isStreamingMsg,
-                                streamingState: chatController.streamingState,
+                                streamingState: activeStreamingState,
                                 maxContentWidth: maxBubbleWidth,
                                 referencedMessage: refMsg,
                                 isHighlighted: highlightedMessageId == msg.id,
@@ -244,14 +247,14 @@ struct ChatPaneView: View {
                                     let urls = atts.map { URL(fileURLWithPath: $0.storagePath) }
                                     QuickLookPreviewManager.shared.present(urls: urls, initialIndex: clickedIdx)
                                 },
-                                onRegenerate: msg.role == "assistant" && !chatController.isGenerating
+                                onRegenerate: msg.role == "assistant" && !isCurrentChatGenerating
                                     ? {
                                         Task { @MainActor in
                                             await chatController.regenerateResponse(forAssistantMessageId: msg.id)
                                         }
                                     }
                                     : nil,
-                                onEditAndResend: msg.role == "user" && !chatController.isGenerating
+                                onEditAndResend: msg.role == "user" && !isCurrentChatGenerating
                                     ? {
                                         replyTarget = nil
                                         editingMessage = msg
@@ -267,11 +270,15 @@ struct ChatPaneView: View {
                             .id(msg.id)
                         }
 
-                        StreamingAutoScrollAnchor(streamingState: chatController.streamingState) {
+                        StreamingAutoScrollAnchor(streamingState: activeStreamingState) {
                             proxy.scrollTo("transcript-bottom", anchor: .bottom)
                         }
-                        .frame(height: 8)
-                        .id("transcript-bottom")
+                        .id("scroll-anchor-\(activeConvId ?? "none")")
+                        .frame(height: 1)
+
+                        Color.clear
+                            .frame(height: 8)
+                            .id("transcript-bottom")
                     }
                     .padding(.horizontal, 18)
                     .padding(.top, 12)

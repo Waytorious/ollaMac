@@ -82,7 +82,10 @@ struct ModelPickerToolbarView: View {
             }
             .help("Choose Model")
 
-            ModelLoadingIndicatorView(streamingState: chatController.streamingState)
+            ModelLoadingIndicatorView(
+                streamingState: chatController.streamingState(for: chatController.selectedConversationId)
+            )
+            .id(chatController.selectedConversationId ?? "none")
         }
         .fixedSize()
     }
