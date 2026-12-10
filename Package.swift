@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "OllaMac",
     platforms: [
-        .macOS(.v12)
+        .macOS(.v11)
     ],
     products: [
         .executable(name: "OllaMac", targets: ["OllaMac"]),

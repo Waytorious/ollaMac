@@ -29,10 +29,11 @@ done
 APP_BUNDLE="$ROOT_DIR/dist/${APP_NAME}.app"
 MAIN_BIN="$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
 WATCHDOG_BIN="$APP_BUNDLE/Contents/Helpers/ollama-watchdog"
+CONCURRENCY_DYLIB="$APP_BUNDLE/Contents/Frameworks/libswift_Concurrency.dylib"
 INFO_PLIST="$APP_BUNDLE/Contents/Info.plist"
 ICON_FILE="$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
-for required in "$MAIN_BIN" "$WATCHDOG_BIN" "$INFO_PLIST" "$ICON_FILE"; do
+for required in "$MAIN_BIN" "$WATCHDOG_BIN" "$CONCURRENCY_DYLIB" "$INFO_PLIST" "$ICON_FILE"; do
     if [[ ! -f "$required" ]]; then
         echo "ERROR: Missing required bundle file: $required" >&2
         exit 1
@@ -85,6 +86,22 @@ verify_binary() {
 
 verify_binary "$MAIN_BIN"
 verify_binary "$WATCHDOG_BIN"
+
+echo "==> Verifying @executable_path/../Frameworks LC_RPATH on $(basename "$MAIN_BIN")"
+if ! otool -l "$MAIN_BIN" | grep -q "@executable_path/../Frameworks"; then
+    echo "ERROR: Missing @executable_path/../Frameworks LC_RPATH on $MAIN_BIN" >&2
+    exit 1
+fi
+echo "    OK: LC_RPATH contains @executable_path/../Frameworks"
+
+DYLIB_ARCHS="$(lipo -archs "$CONCURRENCY_DYLIB")"
+echo "==> Verifying libswift_Concurrency.dylib (archs: $DYLIB_ARCHS)"
+if [[ "$REQUIRE_UNIVERSAL" -eq 1 ]]; then
+    if [[ "$DYLIB_ARCHS" != *"arm64"* || "$DYLIB_ARCHS" != *"x86_64"* ]]; then
+        echo "ERROR: libswift_Concurrency.dylib is not universal (found: $DYLIB_ARCHS)" >&2
+        exit 1
+    fi
+fi
 
 echo "==> Verifying code signature"
 codesign --verify --deep --strict "$APP_BUNDLE"

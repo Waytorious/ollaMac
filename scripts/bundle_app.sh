@@ -70,6 +70,7 @@ if [[ "$MODE" == "universal" ]]; then
         --arch arm64 \
         -Xcc "-mmacosx-version-min=${MIN_MACOS}" \
         -Xcxx "-mmacosx-version-min=${MIN_MACOS}" \
+        -Xlinker -rpath -Xlinker "@executable_path/../Frameworks" \
         -Xswiftc "-target" -Xswiftc "arm64-apple-macosx${MIN_MACOS}"
 
     echo "    -> Building x86_64 slice (x86_64-apple-macosx${MIN_MACOS})"
@@ -80,6 +81,7 @@ if [[ "$MODE" == "universal" ]]; then
         --arch x86_64 \
         -Xcc "-mmacosx-version-min=${MIN_MACOS}" \
         -Xcxx "-mmacosx-version-min=${MIN_MACOS}" \
+        -Xlinker -rpath -Xlinker "@executable_path/../Frameworks" \
         -Xswiftc "-target" -Xswiftc "x86_64-apple-macosx${MIN_MACOS}"
 
     ARM_BIN_DIR="$(swift build --package-path "$ROOT_DIR" --build-path "$ARM_BUILD_PATH" -c release --arch arm64 --show-bin-path)"
@@ -104,6 +106,7 @@ else
         -c "$MODE" \
         -Xcc "-mmacosx-version-min=${MIN_MACOS}" \
         -Xcxx "-mmacosx-version-min=${MIN_MACOS}" \
+        -Xlinker -rpath -Xlinker "@executable_path/../Frameworks" \
         -Xswiftc "-target" -Xswiftc "${HOST_ARCH}-apple-macosx${MIN_MACOS}"
 
     BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c "$MODE" --show-bin-path)"
@@ -115,12 +118,33 @@ echo "==> Assembling $APP_BUNDLE"
 rm -rf "$APP_BUNDLE"
 mkdir -p \
     "$APP_BUNDLE/Contents/MacOS" \
+    "$APP_BUNDLE/Contents/Frameworks" \
     "$APP_BUNDLE/Contents/Helpers" \
     "$APP_BUNDLE/Contents/Resources"
 
 cp "$MAIN_BIN" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp "$WATCHDOG_BIN" "$APP_BUNDLE/Contents/Helpers/ollama-watchdog"
 cp "$ICON_PATH" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+
+DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+CONCURRENCY_DYLIB=""
+for candidate in \
+    "${DEV_DIR}/usr/lib/swift-5.5/macosx/libswift_Concurrency.dylib" \
+    "${DEV_DIR}/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.5/macosx/libswift_Concurrency.dylib" \
+    "/Library/Developer/CommandLineTools/usr/lib/swift-5.5/macosx/libswift_Concurrency.dylib"; do
+    if [[ -f "$candidate" ]]; then
+        CONCURRENCY_DYLIB="$candidate"
+        break
+    fi
+done
+
+if [[ -z "$CONCURRENCY_DYLIB" ]]; then
+    echo "ERROR: Could not locate back-deployed libswift_Concurrency.dylib for macOS 11 support" >&2
+    exit 1
+fi
+
+cp -f "$CONCURRENCY_DYLIB" "$APP_BUNDLE/Contents/Frameworks/libswift_Concurrency.dylib"
+chmod 755 "$APP_BUNDLE/Contents/Frameworks/libswift_Concurrency.dylib"
 
 chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 chmod +x "$APP_BUNDLE/Contents/Helpers/ollama-watchdog"
@@ -170,6 +194,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 EOF
 
 echo "==> Ad-hoc codesigning $APP_BUNDLE"
+codesign --force --sign - "$APP_BUNDLE/Contents/Frameworks/libswift_Concurrency.dylib"
+codesign --force --sign - "$APP_BUNDLE/Contents/Helpers/ollama-watchdog"
 codesign --force --deep --sign - "$APP_BUNDLE"
 
 echo "==> Built $APP_BUNDLE"

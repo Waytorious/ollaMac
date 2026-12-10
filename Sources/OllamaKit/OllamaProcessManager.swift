@@ -217,7 +217,7 @@ public final class OllamaProcessManager: ObservableObject {
         request.timeoutInterval = 1.5
 
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await performDataRequest(request)
             guard let http = response as? HTTPURLResponse else {
                 return .failure(StartupFailure(message: "non-HTTP response"))
             }
@@ -229,6 +229,55 @@ public final class OllamaProcessManager: ObservableObject {
         } catch {
             return .failure(StartupFailure(message: error.localizedDescription))
         }
+    }
+
+    private func performDataRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let taskBox = DataTaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request) { data, response, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    guard let data, let response else {
+                        continuation.resume(throwing: URLError(.badServerResponse))
+                        return
+                    }
+                    continuation.resume(returning: (data, response))
+                }
+                taskBox.storeAndStart(task)
+            }
+        } onCancel: {
+            taskBox.cancel()
+        }
+    }
+}
+
+private final class DataTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var cancelled = false
+
+    func storeAndStart(_ task: URLSessionDataTask) {
+        lock.lock()
+        let shouldCancel = cancelled
+        self.task = task
+        lock.unlock()
+
+        if shouldCancel {
+            task.cancel()
+        } else {
+            task.resume()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let currentTask = task
+        lock.unlock()
+        currentTask?.cancel()
     }
 }
 

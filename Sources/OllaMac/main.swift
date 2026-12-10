@@ -118,7 +118,7 @@ private struct Phase2StatusView: View {
                     Text(logs)
                         .font(.system(size: 11, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                        .selectableTextIfAvailable()
                 }
                 .frame(height: 80)
                 .padding(8)
@@ -128,7 +128,7 @@ private struct Phase2StatusView: View {
 
             Spacer()
 
-            Text("Phase 2 Lifecycle Active — Quitting stops all Ollama processes")
+            Text("macOS 11–27 Lifecycle Active — Quitting stops all Ollama processes")
                 .font(.footnote)
                 .foregroundColor(.secondary)
         }
@@ -151,7 +151,18 @@ private struct DiagnosticRow: View {
                 .font(.system(.body, design: .monospaced))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .textSelection(.enabled)
+                .selectableTextIfAvailable()
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func selectableTextIfAvailable() -> some View {
+        if #available(macOS 12.0, *) {
+            self.textSelection(.enabled)
+        } else {
+            self
         }
     }
 }
