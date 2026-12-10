@@ -1,0 +1,545 @@
+import AVFoundation
+import CoreGraphics
+import CoreVideo
+import Darwin
+import Foundation
+import ImageIO
+import PDFKit
+import Testing
+import UniformTypeIdentifiers
+@testable import OllamaKit
+
+@Suite(.serialized)
+struct OllamaKitTests {
+    @Test func capabilityDetectionModernAndLegacyFormats() throws {
+        // 1. Modern Ollama `/api/show` with explicit `capabilities` array
+        let modernJSON = Data("""
+        {
+          "details": {
+            "family": "qwen25vl",
+            "parameter_size": "7.6B",
+            "quantization_level": "Q4_K_M"
+          },
+          "model_info": {
+            "general.architecture": "qwen25vl",
+            "qwen25vl.context_length": 32768
+          },
+          "capabilities": ["completion", "vision", "tools"]
+        }
+        """.utf8)
+
+        let modern = OllamaCapabilityDetector.detect(
+            modelName: "qwen2.5-vl:7b",
+            digest: "sha256:111",
+            showData: modernJSON
+        )
+        #expect(modern.supportsVision == true)
+        #expect(modern.supportsTools == true)
+        #expect(modern.supportsThinking == false)
+        #expect(modern.isEmbeddingOnly == false)
+        #expect(modern.contextLength == 32768)
+        #expect(modern.parameterSize == "7.6B")
+        #expect(modern.quantization == "Q4_K_M")
+
+        // 2. Legacy `/api/show` without `capabilities` array, using `projector_info` + `clip.*`
+        let legacyVisionJSON = Data("""
+        {
+          "details": {
+            "family": "llama",
+            "parameter_size": "7B",
+            "quantization_level": "Q4_0"
+          },
+          "projector_info": {
+            "clip.vision.image_size": 336
+          },
+          "model_info": {
+            "llama.context_length": 4096
+          }
+        }
+        """.utf8)
+
+        let legacyVision = OllamaCapabilityDetector.detect(
+            modelName: "llava:7b",
+            digest: "sha256:222",
+            showData: legacyVisionJSON
+        )
+        #expect(legacyVision.supportsVision == true)
+        #expect(legacyVision.contextLength == 4096)
+
+        // 3. Text-only model gating and allowedContentTypes
+        let textOnlyJSON = Data("""
+        {
+          "details": {
+            "family": "llama",
+            "parameter_size": "3.2B",
+            "quantization_level": "Q4_K_M"
+          },
+          "capabilities": ["completion"]
+        }
+        """.utf8)
+
+        let textCaps = OllamaCapabilityDetector.detect(
+            modelName: "llama3.2:3b",
+            digest: "sha256:333",
+            showData: textOnlyJSON
+        )
+        #expect(textCaps.supportsVision == false)
+        #expect(textCaps.isEmbeddingOnly == false)
+
+        let textModel = OllamaModelInfo(
+            name: "llama3.2:3b",
+            size: 2_000_000_000,
+            digest: "sha256:333",
+            modifiedAt: "",
+            capabilities: textCaps
+        )
+        #expect(!textModel.supportStatus(for: .image).isSupported)
+        #expect(!textModel.supportStatus(for: .video).isSupported)
+        #expect(textModel.supportStatus(for: .document).isSupported)
+
+        let textAllowed = AttachmentProcessor.allowedContentTypes(for: textCaps)
+        #expect(!textAllowed.contains(.png))
+        #expect(!textAllowed.contains(.mpeg4Movie))
+        #expect(textAllowed.contains(.pdf))
+
+        let visionAllowed = AttachmentProcessor.allowedContentTypes(for: modern)
+        #expect(visionAllowed.contains(.png))
+        #expect(visionAllowed.contains(.mpeg4Movie))
+        #expect(visionAllowed.contains(.pdf))
+
+        // 4. Embedding-only model
+        let embedJSON = Data("""
+        {
+          "capabilities": ["embedding"]
+        }
+        """.utf8)
+        let embedCaps = OllamaCapabilityDetector.detect(
+            modelName: "nomic-embed-text:latest",
+            digest: "sha256:444",
+            showData: embedJSON
+        )
+        #expect(embedCaps.isEmbeddingOnly == true)
+    }
+
+    @Test func imageAttachmentDownscaleAndBase64() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let srcImage = tempDir.appendingPathComponent("large.png")
+        try writeSyntheticPNG(to: srcImage, width: 2400, height: 1600)
+
+        let processor = AttachmentProcessor(storageDirectory: tempDir.appendingPathComponent("Storage"))
+        let prepared = try await processor.process(url: srcImage)
+
+        #expect(prepared.kind == .image)
+        #expect(prepared.width == 1536)
+        #expect(prepared.height == 1024)
+        #expect(prepared.base64Frames.count == 1)
+        #expect(FileManager.default.fileExists(atPath: prepared.storageURL.path))
+
+        let decodedData = try #require(FastBase64.decode(prepared.base64Frames[0]))
+        let source = try #require(CGImageSourceCreateWithData(decodedData as CFData, nil))
+        let cgImage = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(cgImage.width == 1536)
+        #expect(cgImage.height == 1024)
+    }
+
+    @Test func videoAttachmentKeyframeExtraction() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let videoURL = tempDir.appendingPathComponent("sample.mp4")
+        try await writeSyntheticMP4(to: videoURL, width: 320, height: 240, frameCount: 20, fps: 10)
+
+        let processor = AttachmentProcessor(
+            storageDirectory: tempDir.appendingPathComponent("Storage"),
+            maxVideoFrames: 4
+        )
+        let prepared = try await processor.process(url: videoURL)
+
+        #expect(prepared.kind == .video)
+        #expect(prepared.width == 320)
+        #expect(prepared.height == 240)
+        #expect(prepared.durationMs >= 1500)
+        #expect(prepared.base64Frames.count >= 2)
+        #expect(prepared.extractedText.contains("Duration:"))
+
+        for b64 in prepared.base64Frames {
+            let frameData = try #require(FastBase64.decode(b64))
+            let imgSource = try #require(CGImageSourceCreateWithData(frameData as CFData, nil))
+            let cgImg = try #require(CGImageSourceCreateImageAtIndex(imgSource, 0, nil))
+            #expect(cgImg.width > 0 && cgImg.height > 0)
+        }
+    }
+
+    @Test func pdfTextAndBinaryAttachmentProcessing() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let processor = AttachmentProcessor(
+            storageDirectory: tempDir.appendingPathComponent("Storage"),
+            maxExtractedCharacters: 120
+        )
+
+        // 1. PDF extraction via PDFKit
+        let pdfURL = tempDir.appendingPathComponent("notes.pdf")
+        try writeSyntheticPDF(to: pdfURL, text: "OllaMac PDF Verification")
+        let pdfPrepared = try await processor.process(url: pdfURL)
+        #expect(pdfPrepared.kind == .document)
+        #expect(pdfPrepared.extractedText.contains("OllaMac PDF Verification"))
+
+        // 2. Source code text extraction + truncation
+        let swiftURL = tempDir.appendingPathComponent("long.swift")
+        let longCode = String(repeating: "let x = 1\n", count: 40)
+        try Data(longCode.utf8).write(to: swiftURL)
+        let swiftPrepared = try await processor.process(url: swiftURL)
+        #expect(swiftPrepared.kind == .document)
+        #expect(swiftPrepared.extractedText.contains("[Truncated at 120 characters]"))
+
+        // 3. Binary file with NUL bytes rejected
+        let binLogURL = tempDir.appendingPathComponent("fake.txt")
+        try Data([0x48, 0x65, 0x00, 0x6C, 0x6F]).write(to: binLogURL)
+        await #expect(throws: AttachmentError.binaryFileNotSupported("fake.txt")) {
+            _ = try await processor.process(url: binLogURL)
+        }
+
+        // 4. Unsupported archive rejected
+        let zipURL = tempDir.appendingPathComponent("archive.zip")
+        try Data([0x50, 0x4B, 0x03, 0x04]).write(to: zipURL)
+        await #expect(throws: AttachmentError.unsupportedFileType("archive.zip")) {
+            _ = try await processor.process(url: zipURL)
+        }
+    }
+
+    @Test func streamingClientCancellationAndChunkedNDJSON() async throws {
+        let server = try LoopbackMockHTTPServer()
+        defer { server.stop() }
+
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:\(server.port)")!)
+
+        // 1. Chunked /api/chat stream
+        let chatChunks = [
+            "{\"model\":\"qwen3\",\"message\":{\"role\":\"assistant\",\"content\":\"Hel",
+            "lo \",\"thinking\":\"Plan\"},\"done\":false}\n{\"model\":\"qwen3\",\"message\":{\"role\":\"assistant\",\"content\":\"world\"},\"done\":true,\"eval_count\":7}\n"
+        ]
+        server.enqueueResponse(chunks: chatChunks, delayBetweenChunksMs: 10)
+
+        var events: [OllamaStreamEvent] = []
+        for try await ev in client.streamChat(
+            model: "qwen3",
+            messages: [OllamaChatMessage(role: "user", content: "Hi")],
+            think: true
+        ) {
+            events.append(ev)
+        }
+
+        #expect(events.count == 2)
+        #expect(events[0] == .chatDelta(content: "Hello ", thinking: "Plan", done: false, doneReason: "", evalCount: 0, evalDuration: 0))
+        #expect(events[1] == .chatDelta(content: "world", thinking: "", done: true, doneReason: "", evalCount: 7, evalDuration: 0))
+
+        // 2. Chunked /api/pull progress stream
+        server.enqueueResponse(chunks: [
+            "{\"status\":\"pulling manifest\"}\n",
+            "{\"status\":\"downloading\",\"digest\":\"sha256:aa\",\"total\":100,\"completed\":50}\n",
+            "{\"status\":\"success\"}\n"
+        ], delayBetweenChunksMs: 5)
+
+        var pullEvents: [OllamaStreamEvent] = []
+        for try await ev in client.pullModel(name: "llama3.2:3b") {
+            pullEvents.append(ev)
+        }
+        #expect(pullEvents.count == 3)
+        #expect(pullEvents[1] == .pullProgress(status: "downloading", digest: "sha256:aa", completed: 50, total: 100))
+
+        // 3. Stream cancellation stops mid-flight without hanging
+        server.enqueueResponse(chunks: [
+            "{\"message\":{\"content\":\"first\"},\"done\":false}\n",
+            "{\"message\":{\"content\":\"second\"},\"done\":false}\n",
+            "{\"message\":{\"content\":\"third\"},\"done\":true}\n"
+        ], delayBetweenChunksMs: 1200)
+
+        let streamTask = Task {
+            var count = 0
+            for try await _ in client.streamChat(
+                model: "qwen3",
+                messages: [OllamaChatMessage(role: "user", content: "Cancel me")]
+            ) {
+                count += 1
+                if count == 1 {
+                    return count
+                }
+            }
+            return count
+        }
+
+        let received = try await streamTask.value
+        #expect(received == 1)
+    }
+
+    @Test func realOllamaClientAndChatControllerFlow() async throws {
+        let ollamaPath = try #require(OllamaProcessManager.discoverOllamaBinary())
+        let watchdogURL = locateBuiltWatchdog()
+
+        let manager = await MainActor.run {
+            OllamaProcessManager(host: "127.0.0.1:11434")
+        }
+        await manager.start(binaryOverride: ollamaPath, watchdogPathOverride: watchdogURL?.path)
+
+        let store = try ChatStore(path: ":memory:")
+        let client = OllamaClient(host: "127.0.0.1:11434")
+
+        let version = try await client.fetchVersion()
+        #expect(!version.isEmpty)
+
+        let models = try await client.listModelsWithCapabilities(store: store)
+        let running = try await client.listRunningModels()
+        #expect(running.count >= 0)
+
+        let controller = await MainActor.run {
+            ChatController(store: store, client: client)
+        }
+        await controller.refreshModels()
+        let controllerModels = await MainActor.run { controller.models }
+        #expect(controllerModels == models)
+
+        await MainActor.run {
+            _ = controller.createNewConversation(modelName: "llama3.2:3b")
+            manager.stop()
+        }
+
+        #expect(OllamaProcessManager.runningOllamaProcessCount() == 0)
+    }
+
+    // MARK: - Test Fixtures
+
+    private func makeTempDir() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ollamac_kit_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(red: 0.1, green: 0.5, blue: 0.9, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let image = try #require(ctx.makeImage())
+        let dest = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, image, nil)
+        #expect(CGImageDestinationFinalize(dest))
+    }
+
+    private func writeSyntheticPDF(to url: URL, text: String) throws {
+        var box = CGRect(x: 0, y: 0, width: 400, height: 200)
+        let ctx = try #require(CGContext(url as CFURL, mediaBox: &box, nil))
+        ctx.beginPDFPage(nil)
+        let nsStr = text as NSString
+        let attr: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 18)
+        ]
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        nsStr.draw(at: CGPoint(x: 36, y: 120), withAttributes: attr)
+        NSGraphicsContext.restoreGraphicsState()
+        ctx.endPDFPage()
+        ctx.closePDF()
+    }
+
+    private func writeSyntheticMP4(
+        to url: URL,
+        width: Int,
+        height: Int,
+        frameCount: Int,
+        fps: Int32
+    ) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height
+            ]
+        )
+        writer.add(input)
+        #expect(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+
+        for frameIdx in 0..<frameCount {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            var pixelBuffer: CVPixelBuffer?
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                width,
+                height,
+                kCVPixelFormatType_32BGRA,
+                nil,
+                &pixelBuffer
+            )
+            #expect(status == kCVReturnSuccess)
+            if let pb = pixelBuffer {
+                CVPixelBufferLockBaseAddress(pb, [])
+                if let base = CVPixelBufferGetBaseAddress(pb) {
+                    let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+                    memset(base, Int32((frameIdx * 20) & 0xFF), bytesPerRow * height)
+                }
+                CVPixelBufferUnlockBaseAddress(pb, [])
+                let pts = CMTime(value: Int64(frameIdx), timescale: fps)
+                adaptor.append(pb, withPresentationTime: pts)
+            }
+        }
+
+        input.markAsFinished()
+        await withCheckedContinuation { cont in
+            writer.finishWriting {
+                cont.resume()
+            }
+        }
+        #expect(writer.status == .completed)
+    }
+
+    private func locateBuiltWatchdog() -> URL? {
+        let fm = FileManager.default
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let candidates = [
+            packageRoot.appendingPathComponent(".build/debug/OllamaWatchdog"),
+            packageRoot.appendingPathComponent(".build/arm64-apple-macosx/debug/OllamaWatchdog"),
+            packageRoot.appendingPathComponent(".build/x86_64-apple-macosx/debug/OllamaWatchdog")
+        ]
+        return candidates.first(where: { fm.isExecutableFile(atPath: $0.path) })
+    }
+}
+
+/// Minimal in-process loopback HTTP/1.1 mock server for chunked NDJSON tests.
+private final class LoopbackMockHTTPServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var queued: [(chunks: [String], delayMs: Int)] = []
+    private var stopped = false
+    private var thread: Thread?
+
+    init() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw POSIXError(.EIO)
+        }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            throw POSIXError(.EADDRINUSE)
+        }
+
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &len)
+            }
+        }
+
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: boundAddr.sin_port)
+
+        let t = Thread { [weak self] in
+            self?.acceptLoop()
+        }
+        t.start()
+        self.thread = t
+    }
+
+    func enqueueResponse(chunks: [String], delayBetweenChunksMs: Int) {
+        lock.lock()
+        queued.append((chunks, delayBetweenChunksMs))
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+        Darwin.close(listenFD)
+    }
+
+    private func acceptLoop() {
+        signal(SIGPIPE, SIG_IGN)
+        while true {
+            lock.lock()
+            let isStopped = stopped
+            lock.unlock()
+            if isStopped { break }
+
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 {
+                break
+            }
+
+            // Drain HTTP request headers/body briefly so client write doesn't EPIPE.
+            var buf = [UInt8](repeating: 0, count: 4096)
+            _ = Darwin.recv(clientFD, &buf, buf.count, 0)
+
+            lock.lock()
+            let next = queued.isEmpty ? (chunks: ["{\"done\":true}\n"], delayMs: 0) : queued.removeFirst()
+            lock.unlock()
+
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            sendAll(fd: clientFD, string: header)
+
+            for chunk in next.chunks {
+                let hexLen = String(chunk.utf8.count, radix: 16)
+                sendAll(fd: clientFD, string: "\(hexLen)\r\n\(chunk)\r\n")
+                if next.delayMs > 0 {
+                    usleep(useconds_t(next.delayMs * 1000))
+                }
+            }
+            sendAll(fd: clientFD, string: "0\r\n\r\n")
+            Darwin.close(clientFD)
+        }
+    }
+
+    private func sendAll(fd: Int32, string: String) {
+        let data = Array(string.utf8)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+    }
+}

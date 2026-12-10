@@ -88,9 +88,18 @@ verify_binary "$MAIN_BIN"
 verify_binary "$WATCHDOG_BIN"
 
 echo "==> Verifying @executable_path/../Frameworks LC_RPATH on $(basename "$MAIN_BIN")"
-if ! otool -l "$MAIN_BIN" | grep -q "@executable_path/../Frameworks"; then
-    echo "ERROR: Missing @executable_path/../Frameworks LC_RPATH on $MAIN_BIN" >&2
-    exit 1
+if [[ "$REQUIRE_UNIVERSAL" -eq 1 ]]; then
+    for arch in arm64 x86_64; do
+        if [[ "$(otool -l -arch "$arch" "$MAIN_BIN" | grep -F -c "@executable_path/../Frameworks")" -eq 0 ]]; then
+            echo "ERROR: Missing @executable_path/../Frameworks LC_RPATH on $MAIN_BIN ($arch)" >&2
+            exit 1
+        fi
+    done
+else
+    if [[ "$(otool -l "$MAIN_BIN" | grep -F -c "@executable_path/../Frameworks")" -eq 0 ]]; then
+        echo "ERROR: Missing @executable_path/../Frameworks LC_RPATH on $MAIN_BIN" >&2
+        exit 1
+    fi
 fi
 echo "    OK: LC_RPATH contains @executable_path/../Frameworks"
 
