@@ -79,7 +79,7 @@ struct SidebarView: View {
                     .buttonStyle(PlainButtonStyle())
                     .help("New Chat (⌘N)")
                 }
-                .padding(.top, 38)
+                .padding(.top, 4)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
 

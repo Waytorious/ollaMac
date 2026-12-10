@@ -3,6 +3,24 @@ import OllamaKit
 import SwiftUI
 
 enum AppTheme {
+    static let chatBackground = Color(
+        NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(srgbRed: 0.11, green: 0.11, blue: 0.118, alpha: 1.0)
+            }
+            return NSColor.textBackgroundColor
+        }
+    )
+
+    static let cardBackground = Color(
+        NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(srgbRed: 0.145, green: 0.145, blue: 0.157, alpha: 1.0)
+            }
+            return NSColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
+        }
+    )
+
     static let outgoingBubble = Color(
         NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
@@ -15,9 +33,9 @@ enum AppTheme {
     static let incomingBubble = Color(
         NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-                return NSColor(calibratedWhite: 0.17, alpha: 1.0)
+                return NSColor(srgbRed: 0.227, green: 0.227, blue: 0.239, alpha: 1.0)
             }
-            return NSColor(calibratedRed: 0.91, green: 0.91, blue: 0.93, alpha: 1.0)
+            return NSColor(srgbRed: 0.914, green: 0.914, blue: 0.922, alpha: 1.0)
         }
     )
 
@@ -27,27 +45,27 @@ enum AppTheme {
     static let codeBackground = Color(
         NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-                return NSColor(calibratedWhite: 0.11, alpha: 1.0)
+                return NSColor(srgbRed: 0.086, green: 0.086, blue: 0.094, alpha: 1.0)
             }
-            return NSColor(calibratedWhite: 0.96, alpha: 1.0)
+            return NSColor(calibratedWhite: 1.0, alpha: 1.0)
         }
     )
 
     static let codeHeaderBackground = Color(
         NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-                return NSColor(calibratedWhite: 0.15, alpha: 1.0)
+                return NSColor(srgbRed: 0.141, green: 0.141, blue: 0.153, alpha: 1.0)
             }
-            return NSColor(calibratedWhite: 0.92, alpha: 1.0)
+            return NSColor(srgbRed: 0.949, green: 0.949, blue: 0.961, alpha: 1.0)
         }
     )
 
     static let thinkingBackground = Color(
         NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-                return NSColor(calibratedWhite: 0.13, alpha: 0.85)
+                return NSColor(srgbRed: 0.169, green: 0.169, blue: 0.180, alpha: 0.9)
             }
-            return NSColor(calibratedWhite: 0.95, alpha: 0.9)
+            return NSColor(srgbRed: 0.969, green: 0.969, blue: 0.976, alpha: 0.95)
         }
     )
 
@@ -99,48 +117,70 @@ struct ChatBubbleShape: Shape {
     let showTail: Bool
 
     func path(in rect: CGRect) -> Path {
-        let radius: CGFloat = min(17, min(rect.width, rect.height) * 0.5)
-        let tailWidth: CGFloat = showTail ? 6 : 0
-        let bodyRect = isOutgoing
-            ? CGRect(x: rect.minX, y: rect.minY, width: max(0, rect.width - tailWidth), height: rect.height)
-            : CGRect(x: rect.minX + tailWidth, y: rect.minY, width: max(0, rect.width - tailWidth), height: rect.height)
+        let w = rect.width
+        let h = rect.height
+        guard w > 0, h > 0 else { return Path() }
 
-        var path = Path(roundedRect: bodyRect, cornerRadius: radius, style: .continuous)
+        let tailW: CGFloat = (showTail && h >= 20) ? 6 : 0
+        let bodyW = max(0, w - tailW)
+        let r = min(17, min(bodyW, h) * 0.5)
 
-        if showTail && rect.height >= 22 {
-            if isOutgoing {
-                let tailBaseX = bodyRect.maxX
-                let tailTipX = rect.maxX
-                let bottomY = rect.maxY
-                var tail = Path()
-                tail.move(to: CGPoint(x: tailBaseX - 6, y: bottomY - 2))
-                tail.addQuadCurve(
-                    to: CGPoint(x: tailTipX, y: bottomY),
-                    control: CGPoint(x: tailBaseX + 1, y: bottomY)
-                )
-                tail.addQuadCurve(
-                    to: CGPoint(x: tailBaseX, y: bottomY - 12),
-                    control: CGPoint(x: tailBaseX + 1, y: bottomY - 4)
-                )
-                tail.closeSubpath()
-                path.addPath(tail)
-            } else {
-                let tailBaseX = bodyRect.minX
-                let tailTipX = rect.minX
-                let bottomY = rect.maxY
-                var tail = Path()
-                tail.move(to: CGPoint(x: tailBaseX + 6, y: bottomY - 2))
-                tail.addQuadCurve(
-                    to: CGPoint(x: tailTipX, y: bottomY),
-                    control: CGPoint(x: tailBaseX - 1, y: bottomY)
-                )
-                tail.addQuadCurve(
-                    to: CGPoint(x: tailBaseX, y: bottomY - 12),
-                    control: CGPoint(x: tailBaseX - 1, y: bottomY - 4)
-                )
-                tail.closeSubpath()
-                path.addPath(tail)
-            }
+        if tailW == 0 {
+            return Path(roundedRect: rect, cornerRadius: r, style: .continuous)
+        }
+
+        var path = Path()
+        path.move(to: CGPoint(x: r, y: 0))
+        path.addLine(to: CGPoint(x: bodyW - r, y: 0))
+        path.addArc(
+            center: CGPoint(x: bodyW - r, y: r),
+            radius: r,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(0),
+            clockwise: false
+        )
+
+        let tailStartY = max(r, h - 13)
+        path.addLine(to: CGPoint(x: bodyW, y: tailStartY))
+        path.addCurve(
+            to: CGPoint(x: w, y: h),
+            control1: CGPoint(x: bodyW, y: h - 4.5),
+            control2: CGPoint(x: bodyW + tailW * 0.5, y: h - 1.0)
+        )
+        path.addCurve(
+            to: CGPoint(x: bodyW - 5.5, y: h - 3.0),
+            control1: CGPoint(x: bodyW + 1.5, y: h),
+            control2: CGPoint(x: bodyW - 2.0, y: h - 0.5)
+        )
+        path.addCurve(
+            to: CGPoint(x: bodyW - r, y: h),
+            control1: CGPoint(x: bodyW - 8.5, y: h - 0.5),
+            control2: CGPoint(x: bodyW - r * 0.65, y: h)
+        )
+
+        path.addLine(to: CGPoint(x: r, y: h))
+        path.addArc(
+            center: CGPoint(x: r, y: h - r),
+            radius: r,
+            startAngle: .degrees(90),
+            endAngle: .degrees(180),
+            clockwise: false
+        )
+        path.addLine(to: CGPoint(x: 0, y: r))
+        path.addArc(
+            center: CGPoint(x: r, y: r),
+            radius: r,
+            startAngle: .degrees(180),
+            endAngle: .degrees(270),
+            clockwise: false
+        )
+        path.closeSubpath()
+
+        if !isOutgoing {
+            path = path.applying(CGAffineTransform(translationX: w, y: 0).scaledBy(x: -1, y: 1))
+        }
+        if rect.minX != 0 || rect.minY != 0 {
+            path = path.applying(CGAffineTransform(translationX: rect.minX, y: rect.minY))
         }
 
         return path

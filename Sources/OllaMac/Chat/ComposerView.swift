@@ -89,20 +89,21 @@ struct ComposerView: View {
             }
 
             HStack(alignment: .bottom, spacing: 8) {
-                Menu {
-                    attachMenuItem(title: "Attach Photo…", kind: .image, icon: "photo")
-                    attachMenuItem(title: "Attach Video…", kind: .video, icon: "film")
-                    attachMenuItem(title: "Attach Document or File…", kind: .document, icon: "doc")
-                } label: {
+                NativeMenuButton(
+                    anchorEdge: .top,
+                    isDisabled: chatController.selectedModelName.isEmpty,
+                    entries: attachMenuEntries
+                ) {
                     Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 23))
-                        .foregroundColor(Color(NSColor.secondaryLabelColor))
-                        .frame(width: 30, height: 30)
+                        .font(.system(size: 25))
+                        .foregroundColor(
+                            chatController.selectedModelName.isEmpty
+                                ? Color(NSColor.tertiaryLabelColor)
+                                : Color(NSColor.secondaryLabelColor)
+                        )
+                        .frame(width: 30, height: 34)
+                        .contentShape(Rectangle())
                 }
-                .menuStyle(BorderlessButtonMenuStyle())
-                .hiddenMenuIndicatorIfAvailable()
-                .fixedSize()
-                .disabled(chatController.selectedModelName.isEmpty)
                 .help("Attach Photos, Videos, or Files")
 
                 ComposerTextView(
@@ -135,7 +136,7 @@ struct ComposerView: View {
                         Image(systemName: "stop.circle.fill")
                             .font(.system(size: 26))
                             .foregroundColor(Color(NSColor.systemRed))
-                            .frame(width: 30, height: 30)
+                            .frame(width: 30, height: 34)
                     }
                     .buttonStyle(PlainButtonStyle())
                     .help("Stop Generating (⌘.)")
@@ -144,7 +145,7 @@ struct ComposerView: View {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 26))
                             .foregroundColor(canSend ? Color.accentColor : Color(NSColor.tertiaryLabelColor))
-                            .frame(width: 30, height: 30)
+                            .frame(width: 30, height: 34)
                     }
                     .buttonStyle(PlainButtonStyle())
                     .disabled(!canSend)
@@ -165,8 +166,15 @@ struct ComposerView: View {
         )
     }
 
-    @ViewBuilder
-    private func attachMenuItem(title: String, kind: AttachmentKind, icon: String) -> some View {
+    private func attachMenuEntries() -> [NativeMenuEntry] {
+        [
+            attachEntry(title: "Attach Photo…", kind: .image, systemImage: "photo"),
+            attachEntry(title: "Attach Video…", kind: .video, systemImage: "film"),
+            attachEntry(title: "Attach Document or File…", kind: .document, systemImage: "doc")
+        ]
+    }
+
+    private func attachEntry(title: String, kind: AttachmentKind, systemImage: String) -> NativeMenuEntry {
         let status = activeModel?.supportStatus(for: kind) ?? .supported
         let labelText: String = {
             if case .unsupported = status {
@@ -174,13 +182,14 @@ struct ComposerView: View {
             }
             return title
         }()
-
-        Button(action: {
-            openFilePicker(for: kind)
-        }) {
-            Label(labelText, systemImage: icon)
-        }
-        .disabled(!status.isSupported)
+        return .item(
+            title: labelText,
+            systemImage: systemImage,
+            isEnabled: status.isSupported,
+            action: {
+                openFilePicker(for: kind)
+            }
+        )
     }
 
     private func openFilePicker(for kind: AttachmentKind) {
@@ -243,13 +252,3 @@ private struct StagedAttachmentChip: View {
     }
 }
 
-private extension View {
-    @ViewBuilder
-    func hiddenMenuIndicatorIfAvailable() -> some View {
-        if #available(macOS 12.0, *) {
-            self.menuIndicator(.hidden)
-        } else {
-            self
-        }
-    }
-}

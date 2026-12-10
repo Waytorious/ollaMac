@@ -22,6 +22,10 @@ final class SplitViewController: NSSplitViewController {
             onOpenModels: onOpenModels
         )
         let sidebarHost = NSHostingController(rootView: sidebarRoot)
+        sidebarHost.preferredContentSize = NSSize(width: 260, height: 720)
+        if #available(macOS 13.0, *) {
+            sidebarHost.sizingOptions = []
+        }
         self.sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarHost)
         self.sidebarItem.minimumThickness = 230
         self.sidebarItem.maximumThickness = 360
@@ -37,9 +41,13 @@ final class SplitViewController: NSSplitViewController {
             onRestartOllama: onRestartOllama
         )
         let chatHost = NSHostingController(rootView: chatRoot)
+        chatHost.preferredContentSize = NSSize(width: 780, height: 720)
+        if #available(macOS 13.0, *) {
+            chatHost.sizingOptions = []
+        }
         self.chatItem = NSSplitViewItem(viewController: chatHost)
         self.chatItem.minimumThickness = 480
-        self.chatItem.titlebarSeparatorStyle = .none
+        self.chatItem.titlebarSeparatorStyle = .line
 
         super.init(nibName: nil, bundle: nil)
 

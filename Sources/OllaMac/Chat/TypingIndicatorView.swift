@@ -16,7 +16,8 @@ struct TypingIndicatorView: View {
                     .scaleEffect(dotScale(for: index))
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.leading, 19)
+        .padding(.trailing, 13)
         .padding(.vertical, 11)
         .background(
             ChatBubbleShape(isOutgoing: false, showTail: true)

@@ -16,35 +16,33 @@ struct ChatPaneView: View {
     @State private var attachmentNotice: String?
 
     var body: some View {
-        VStack(spacing: 0) {
-            ChatHeaderView(
-                processManager: processManager,
-                chatController: chatController,
-                onOpenModels: onOpenModels,
-                onOpenSettings: onOpenSettings
-            )
+        ZStack {
+            AppTheme.chatBackground
+                .ignoresSafeArea()
 
-            if let err = chatController.lastError ?? attachmentNotice {
-                ErrorBannerView(message: err) {
-                    chatController.lastError = nil
-                    attachmentNotice = nil
+            VStack(spacing: 0) {
+                if let err = chatController.lastError ?? attachmentNotice {
+                    ErrorBannerView(message: err) {
+                        chatController.lastError = nil
+                        attachmentNotice = nil
+                    }
                 }
+
+                transcriptOrEmptyState
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                ComposerView(
+                    chatController: chatController,
+                    draftText: $draftText,
+                    stagedAttachments: $stagedAttachments,
+                    onAttachFiles: handleIncomingURLs,
+                    onPasteImageData: handlePastedImageData,
+                    onSend: sendDraft,
+                    onStop: { chatController.stopGenerating() }
+                )
+                .layoutPriority(1)
             }
-
-            transcriptOrEmptyState
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            ComposerView(
-                chatController: chatController,
-                draftText: $draftText,
-                stagedAttachments: $stagedAttachments,
-                onAttachFiles: handleIncomingURLs,
-                onPasteImageData: handlePastedImageData,
-                onSend: sendDraft,
-                onStop: { chatController.stopGenerating() }
-            )
         }
-        .background(Color(NSColor.windowBackgroundColor))
         .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
             handleDrop(providers: providers)
         }
@@ -54,54 +52,73 @@ struct ChatPaneView: View {
     private var transcriptOrEmptyState: some View {
         switch processManager.state {
         case .failed(let message, let logs):
-            VStack(spacing: 14) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 34))
-                    .foregroundColor(Color(NSColor.systemOrange))
-                Text("Ollama Could Not Start")
-                    .font(.system(size: 16, weight: .semibold))
-                Text(message)
-                    .font(.system(size: 13))
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
-                if !logs.isEmpty {
-                    ScrollView {
-                        Text(logs)
-                            .font(.system(size: 11, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .selectableTextIfAvailable()
+            centeredScrollContainer {
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 34))
+                        .foregroundColor(Color(NSColor.systemOrange))
+                    Text("Ollama Could Not Start")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(message)
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    if !logs.isEmpty {
+                        ScrollView {
+                            Text(logs)
+                                .font(.system(size: 11, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .selectableTextIfAvailable()
+                        }
+                        .frame(maxWidth: 480, maxHeight: 120)
+                        .padding(8)
+                        .background(AppTheme.cardBackground)
+                        .cornerRadius(8)
                     }
-                    .frame(maxWidth: 480, maxHeight: 120)
-                    .padding(8)
-                    .background(Color(NSColor.textBackgroundColor))
-                    .cornerRadius(8)
+                    HStack(spacing: 10) {
+                        Button("Retry Launch", action: onRestartOllama)
+                        Button("Open Settings…", action: onOpenSettings)
+                    }
                 }
-                HStack(spacing: 10) {
-                    Button("Retry Launch", action: onRestartOllama)
-                    Button("Open Settings…", action: onOpenSettings)
-                }
+                .padding(24)
             }
-            .padding(24)
 
         case .running where chatController.models.isEmpty && chatController.messages.isEmpty:
-            ZeroModelsWelcomeView(chatController: chatController, onOpenModels: onOpenModels)
+            centeredScrollContainer {
+                ZeroModelsWelcomeView(chatController: chatController, onOpenModels: onOpenModels)
+            }
 
         default:
             if chatController.messages.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.system(size: 36))
-                        .foregroundColor(Color(NSColor.tertiaryLabelColor))
-                    Text(chatController.selectedModel?.displayName ?? "OllaMac")
-                        .font(.system(size: 17, weight: .semibold))
-                    Text("Type a message below or attach a file to start a conversation.")
-                        .font(.system(size: 13))
-                        .foregroundColor(.secondary)
+                centeredScrollContainer {
+                    VStack(spacing: 10) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 36))
+                            .foregroundColor(Color(NSColor.tertiaryLabelColor))
+                        Text(chatController.selectedModel?.displayName ?? "OllaMac")
+                            .font(.system(size: 17, weight: .semibold))
+                        Text("Type a message below or attach a file to start a conversation.")
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(24)
                 }
-                .padding(24)
             } else {
                 transcriptScrollView
+            }
+        }
+    }
+
+    private func centeredScrollContainer<Content: View>(@ViewBuilder content: @escaping () -> Content) -> some View {
+        GeometryReader { geo in
+            ScrollView {
+                VStack {
+                    Spacer(minLength: 12)
+                    content()
+                    Spacer(minLength: 12)
+                }
+                .frame(minWidth: geo.size.width, minHeight: geo.size.height)
             }
         }
     }
@@ -320,7 +337,11 @@ private struct ZeroModelsWelcomeView: View {
                         .padding(10)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color(NSColor.controlBackgroundColor))
+                                .fill(AppTheme.cardBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(AppTheme.hairline.opacity(0.45), lineWidth: 0.75)
                         )
                     }
                 }

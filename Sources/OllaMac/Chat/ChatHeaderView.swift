@@ -1,11 +1,13 @@
+import AppKit
 import OllamaKit
 import SwiftUI
 
-struct ChatHeaderView: View {
+struct ModelPickerToolbarView: View {
     @ObservedObject var processManager: OllamaProcessManager
     @ObservedObject var chatController: ChatController
     let onOpenModels: () -> Void
-    let onOpenSettings: () -> Void
+
+    @State private var isHovering = false
 
     private var activeModel: OllamaModelInfo? {
         chatController.selectedModel
@@ -35,110 +37,96 @@ struct ChatHeaderView: View {
     }
 
     var body: some View {
-        ZStack {
-            AdaptiveSurfaceView(role: .header)
+        HStack(spacing: 10) {
+            NativeMenuButton(anchorEdge: .bottom, entries: menuEntries) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 7, height: 7)
 
-            HStack(spacing: 12) {
-                Menu {
-                    if chatController.chatModels.isEmpty {
-                        Text("No models installed")
-                    } else {
-                        ForEach(chatController.chatModels) { model in
-                            Button(action: {
-                                chatController.selectModel(model.name)
-                            }) {
-                                HStack {
-                                    Text(modelLabel(for: model))
-                                    if model.name == chatController.selectedModelName {
-                                        Spacer()
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
+                    Text(headerTitle)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(Color(NSColor.labelColor))
+                        .lineLimit(1)
+
+                    if let model = activeModel {
+                        if model.supportsImages {
+                            Image(systemName: "eye")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        if model.capabilities.supportsThinking {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
                         }
                     }
 
-                    Divider()
-
-                    Button("Manage Models…", action: onOpenModels)
-                } label: {
-                    HStack(spacing: 7) {
-                        Circle()
-                            .fill(statusDotColor)
-                            .frame(width: 7, height: 7)
-
-                        Text(headerTitle)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(Color(NSColor.labelColor))
-
-                        if let model = activeModel {
-                            if model.supportsImages {
-                                Image(systemName: "eye")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                            }
-                            if model.capabilities.supportsThinking {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color(NSColor.controlBackgroundColor).opacity(0.55))
-                    )
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(.secondary)
                 }
-                .menuStyle(BorderlessButtonMenuStyle())
-                .fixedSize()
-                .help("Choose Model")
-
-                Spacer()
-
-                if chatController.isWaitingForFirstToken {
-                    HStack(spacing: 5) {
-                        ProgressView()
-                            .scaleEffect(0.55)
-                            .frame(width: 14, height: 14)
-                        Text("Loading model…")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                    }
-                }
-
-                Button(action: onOpenModels) {
-                    Image(systemName: "square.stack.3d.up")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(Color(NSColor.secondaryLabelColor))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(PlainButtonStyle())
-                .help("Manage Models (⌘M)")
-
-                Button(action: onOpenSettings) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(Color(NSColor.secondaryLabelColor))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(PlainButtonStyle())
-                .help("Settings (⌘,)")
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(
+                            isHovering
+                                ? Color(NSColor.labelColor).opacity(0.08)
+                                : Color(NSColor.labelColor).opacity(0.04)
+                        )
+                )
             }
-            .padding(.horizontal, 16)
+            .onHover { hovering in
+                isHovering = hovering
+            }
+            .help("Choose Model")
+
+            if chatController.isWaitingForFirstToken {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .scaleEffect(0.55)
+                        .frame(width: 14, height: 14)
+                    Text("Loading model…")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+            }
         }
-        .frame(height: 50)
-        .overlay(
-            Rectangle()
-                .fill(AppTheme.hairline)
-                .frame(height: 0.5),
-            alignment: .bottom
+        .fixedSize()
+    }
+
+    private func menuEntries() -> [NativeMenuEntry] {
+        var result: [NativeMenuEntry] = []
+
+        if chatController.chatModels.isEmpty {
+            result.append(.item(title: "No models installed", isEnabled: false, action: {}))
+        } else {
+            for model in chatController.chatModels {
+                let modelName = model.name
+                result.append(
+                    .item(
+                        title: modelLabel(for: model),
+                        isEnabled: true,
+                        isChecked: modelName == chatController.selectedModelName,
+                        action: {
+                            chatController.selectModel(modelName)
+                        }
+                    )
+                )
+            }
+        }
+
+        result.append(.separator)
+        result.append(
+            .item(
+                title: "Manage Models…",
+                systemImage: "square.stack.3d.up",
+                isEnabled: true,
+                action: onOpenModels
+            )
         )
+        return result
     }
 
     private func modelLabel(for model: OllamaModelInfo) -> String {
