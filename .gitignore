@@ -1,0 +1,15 @@
+# SwiftPM & Xcode build artifacts
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+
+# Packaged output & temporary build artifacts
+dist/
+build/
+
+# macOS Finder & editor noise
+.DS_Store
+*.swp
+*~
