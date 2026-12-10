@@ -70,6 +70,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         if !frameRestored {
             window.setContentSize(NSSize(width: 1040, height: 720))
             window.center()
+            splitVC.splitView.setPosition(260, ofDividerAt: 0)
         }
         window.setFrameAutosaveName("OllaMacMainWindow")
     }
