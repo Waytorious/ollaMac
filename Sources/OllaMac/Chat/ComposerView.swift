@@ -5,15 +5,16 @@ import UniformTypeIdentifiers
 
 struct ComposerView: View {
     @ObservedObject var chatController: ChatController
-    @Binding var draftText: String
-    @Binding var stagedAttachments: [PreparedAttachment]
     @Binding var replyTarget: ReplyTarget?
     @Binding var editingMessage: MessageRecord?
-    let onAttachFiles: ([URL]) -> Void
-    let onPasteImageData: (Data) -> Void
-    let onSend: () -> Void
+    @Binding var pendingDroppedURLs: [URL]
+    let onNotice: (String) -> Void
+    let onSendMessage: (String, [PreparedAttachment]) -> Void
+    let onSubmitEdit: (MessageRecord, String) -> Void
     let onStop: () -> Void
 
+    @State private var draftText: String = ""
+    @State private var stagedAttachments: [PreparedAttachment] = []
     @State private var editorHeight: CGFloat = 28
 
     private var activeModel: OllamaModelInfo? {
@@ -196,13 +197,10 @@ struct ComposerView: View {
                     dynamicHeight: $editorHeight,
                     placeholder: placeholderText,
                     isDisabled: chatController.selectedModelName.isEmpty,
-                    onSubmit: {
-                        if canSend {
-                            onSend()
-                        }
-                    },
-                    onPasteFileURLs: onAttachFiles,
-                    onPasteImageData: onPasteImageData
+                    onSubmit: triggerSubmit,
+                    onCancel: handleCancelShortcut,
+                    onPasteFileURLs: handleIncomingURLs,
+                    onPasteImageData: handlePastedImageData
                 )
                 .frame(height: editorHeight)
                 .padding(.horizontal, 8)
@@ -226,7 +224,7 @@ struct ComposerView: View {
                     .buttonStyle(PlainButtonStyle())
                     .help("Stop Generating (⌘.)")
                 } else {
-                    Button(action: onSend) {
+                    Button(action: triggerSubmit) {
                         Image(systemName: editingMessage != nil ? "checkmark.circle.fill" : "arrow.up.circle.fill")
                             .font(.system(size: 26))
                             .foregroundColor(canSend ? Color.accentColor : Color(NSColor.tertiaryLabelColor))
@@ -240,15 +238,88 @@ struct ComposerView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(
-            AdaptiveSurfaceView(role: .composer)
-        )
+        .background(AppTheme.chatBackground)
         .overlay(
             Rectangle()
                 .fill(AppTheme.hairline.opacity(0.5))
                 .frame(height: 0.5),
             alignment: .top
         )
+        .onChange(of: editingMessage?.id) { newId in
+            if newId != nil, let edit = editingMessage {
+                draftText = edit.content
+            }
+        }
+        .onChange(of: pendingDroppedURLs) { urls in
+            guard !urls.isEmpty else { return }
+            let incoming = urls
+            pendingDroppedURLs = []
+            handleIncomingURLs(incoming)
+        }
+    }
+
+    private func triggerSubmit() {
+        guard canSend else { return }
+        if let editTarget = editingMessage {
+            let updatedText = draftText
+            editingMessage = nil
+            draftText = ""
+            onSubmitEdit(editTarget, updatedText)
+            return
+        }
+
+        let text = draftText
+        let attachments = stagedAttachments
+        draftText = ""
+        stagedAttachments = []
+        onSendMessage(text, attachments)
+    }
+
+    private func handleCancelShortcut() {
+        if editingMessage != nil {
+            editingMessage = nil
+            draftText = ""
+        } else if replyTarget != nil {
+            replyTarget = nil
+        }
+    }
+
+    private func handleIncomingURLs(_ urls: [URL]) {
+        Task { @MainActor in
+            for url in urls {
+                guard let kind = AttachmentProcessor.classify(url: url) else {
+                    onNotice("Unsupported file type: \(url.lastPathComponent).")
+                    continue
+                }
+                if let model = chatController.selectedModel,
+                   case .unsupported(let reason) = model.supportStatus(for: kind) {
+                    onNotice(reason)
+                    continue
+                }
+                do {
+                    let prepared = try await chatController.attachmentProcessor.process(url: url)
+                    stagedAttachments.append(prepared)
+                } catch {
+                    onNotice(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func handlePastedImageData(_ data: Data) {
+        Task { @MainActor in
+            if let model = chatController.selectedModel,
+               case .unsupported(let reason) = model.supportStatus(for: .image) {
+                onNotice(reason)
+                return
+            }
+            do {
+                let prepared = try await chatController.attachmentProcessor.processImageData(data)
+                stagedAttachments.append(prepared)
+            } catch {
+                onNotice(error.localizedDescription)
+            }
+        }
     }
 
     private func attachMenuEntries() -> [NativeMenuEntry] {
@@ -287,7 +358,7 @@ struct ComposerView: View {
             categoryFilter: kind
         )
         if panel.runModal() == .OK {
-            onAttachFiles(panel.urls)
+            handleIncomingURLs(panel.urls)
         }
     }
 }
@@ -298,29 +369,53 @@ private struct StagedAttachmentChip: View {
     let onPreview: () -> Void
     let onRemove: () -> Void
 
-    @State private var videoThumb: NSImage?
+    @State private var thumbImage: NSImage?
 
     var body: some View {
         HStack(spacing: 6) {
-            if attachment.kind == .image, let img = NSImage(contentsOf: attachment.storageURL) {
-                Image(nsImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 24, height: 24)
-                    .clipped()
-                    .cornerRadius(4)
+            if attachment.kind == .image {
+                Group {
+                    if let img = thumbImage ?? AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storageURL.path) {
+                        Image(nsImage: img)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 24, height: 24)
+                            .clipped()
+                            .cornerRadius(4)
+                    } else {
+                        Image(systemName: "photo")
+                            .font(.system(size: 13))
+                            .foregroundColor(Color.accentColor)
+                    }
+                }
+                .onAppear {
+                    if thumbImage == nil && AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storageURL.path) == nil {
+                        Task { @MainActor in
+                            thumbImage = await AttachmentMediaHelper.shared.loadImageThumbnail(path: attachment.storageURL.path, maxPixelSize: 96)
+                        }
+                    }
+                }
             } else if attachment.kind == .video {
-                if let thumb = videoThumb ?? AttachmentMediaHelper.shared.cachedVideoThumbnail(for: attachment.storageURL.path) {
-                    Image(nsImage: thumb)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 24, height: 24)
-                        .clipped()
-                        .cornerRadius(4)
-                } else {
-                    Image(systemName: "film")
-                        .font(.system(size: 13))
-                        .foregroundColor(isUnsupported ? Color(NSColor.systemOrange) : Color.accentColor)
+                Group {
+                    if let thumb = thumbImage ?? AttachmentMediaHelper.shared.cachedVideoThumbnail(for: attachment.storageURL.path) {
+                        Image(nsImage: thumb)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 24, height: 24)
+                            .clipped()
+                            .cornerRadius(4)
+                    } else {
+                        Image(systemName: "film")
+                            .font(.system(size: 13))
+                            .foregroundColor(isUnsupported ? Color(NSColor.systemOrange) : Color.accentColor)
+                    }
+                }
+                .onAppear {
+                    if thumbImage == nil && AttachmentMediaHelper.shared.cachedVideoThumbnail(for: attachment.storageURL.path) == nil {
+                        Task { @MainActor in
+                            thumbImage = await AttachmentMediaHelper.shared.loadVideoThumbnail(path: attachment.storageURL.path)
+                        }
+                    }
                 }
             } else {
                 Image(nsImage: AttachmentMediaHelper.shared.fileIcon(for: attachment.filename, path: attachment.storageURL.path))
@@ -353,12 +448,5 @@ private struct StagedAttachmentChip: View {
         )
         .contentShape(Rectangle())
         .onTapGesture(perform: onPreview)
-        .onAppear {
-            if attachment.kind == .video && videoThumb == nil {
-                Task { @MainActor in
-                    videoThumb = await AttachmentMediaHelper.shared.loadVideoThumbnail(path: attachment.storageURL.path)
-                }
-            }
-        }
     }
 }

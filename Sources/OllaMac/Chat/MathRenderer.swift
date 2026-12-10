@@ -1,9 +1,260 @@
 import AppKit
+import OllamaKit
 import SwiftUI
+
+// MARK: - Rich Text & Markdown Block Render Cache
+
+@MainActor
+final class RichTextRenderCache {
+    static let shared = RichTextRenderCache()
+
+    private final class ParsedBlocksEntry: NSObject {
+        let content: String
+        let thinking: String
+        let blocks: [MarkdownBlock]
+
+        init(content: String, thinking: String, blocks: [MarkdownBlock]) {
+            self.content = content
+            self.thinking = thinking
+            self.blocks = blocks
+        }
+    }
+
+    private final class AttributedEntry: NSObject {
+        let attributedString: NSAttributedString
+
+        init(_ attributedString: NSAttributedString) {
+            self.attributedString = attributedString
+        }
+    }
+
+    private final class SizeEntry: NSObject {
+        let size: CGSize
+
+        init(_ size: CGSize) {
+            self.size = size
+        }
+    }
+
+    private let parsedBlocksCache = NSCache<NSString, ParsedBlocksEntry>()
+    private let attributedCache = NSCache<NSString, AttributedEntry>()
+    private let sizeCache = NSCache<NSString, SizeEntry>()
+
+    private init() {
+        parsedBlocksCache.countLimit = 400
+        attributedCache.countLimit = 600
+        sizeCache.countLimit = 1200
+    }
+
+    func parsedBlocks(for message: MessageRecord) -> [MarkdownBlock] {
+        let key = message.id as NSString
+        if let entry = parsedBlocksCache.object(forKey: key),
+           entry.content == message.content,
+           entry.thinking == message.thinking {
+            return entry.blocks
+        }
+        let parser = IncrementalMarkdownParser()
+        if !message.thinking.isEmpty {
+            parser.appendThinking(message.thinking)
+        }
+        if !message.content.isEmpty {
+            parser.append(message.content)
+        }
+        parser.finish()
+        let blocks = parser.blocks
+        parsedBlocksCache.setObject(
+            ParsedBlocksEntry(content: message.content, thinking: message.thinking, blocks: blocks),
+            forKey: key
+        )
+        return blocks
+    }
+
+    func coalescedDocument(for blocks: [MarkdownBlock], cacheKey: String) -> NSAttributedString {
+        let key = cacheKey as NSString
+        if let cached = attributedCache.object(forKey: key) {
+            return cached.attributedString
+        }
+        let built = InlineRichTextBuilder.buildCoalescedDocument(blocks: blocks)
+        attributedCache.setObject(AttributedEntry(built), forKey: key)
+        return built
+    }
+
+    func plainMessage(text: String, color: NSColor, size: CGFloat, cacheKey: String) -> NSAttributedString {
+        let key = cacheKey as NSString
+        if let cached = attributedCache.object(forKey: key) {
+            return cached.attributedString
+        }
+        let built = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: size),
+                .foregroundColor: color
+            ]
+        )
+        attributedCache.setObject(AttributedEntry(built), forKey: key)
+        return built
+    }
+
+    func measuredSize(forKey cacheKey: String, attributedString: NSAttributedString, maxWidth: CGFloat) -> CGSize {
+        let bucketWidth = max(40, ceil(maxWidth))
+        let sizeKey = "\(cacheKey)@\(Int(bucketWidth))" as NSString
+        if let cached = sizeCache.object(forKey: sizeKey) {
+            return cached.size
+        }
+
+        let measured: CGSize
+        if attributedString.length == 0 {
+            measured = CGSize(width: 1, height: 16)
+        } else {
+            let storage = NSTextStorage(attributedString: attributedString)
+            let lm = NSLayoutManager()
+            let tc = NSTextContainer(size: NSSize(width: bucketWidth, height: .greatestFiniteMagnitude))
+            tc.lineFragmentPadding = 0
+            lm.addTextContainer(tc)
+            storage.addLayoutManager(lm)
+            lm.ensureLayout(for: tc)
+            let rect = lm.usedRect(for: tc)
+            measured = CGSize(
+                width: min(bucketWidth, ceil(rect.width) + 2),
+                height: max(14, ceil(rect.height))
+            )
+        }
+
+        sizeCache.setObject(SizeEntry(measured), forKey: sizeKey)
+        return measured
+    }
+}
 
 // MARK: - Inline Rich Text Builder (Markdown + HTML + Inline LaTeX Math)
 
 enum InlineRichTextBuilder {
+    static func buildCoalescedDocument(blocks: [MarkdownBlock]) -> NSAttributedString {
+        let doc = NSMutableAttributedString()
+
+        for (blockIdx, block) in blocks.enumerated() {
+            let isLastBlock = (blockIdx == blocks.count - 1)
+            if blockIdx > 0 {
+                doc.append(NSAttributedString(string: "\n"))
+            }
+
+            switch block.kind {
+            case .heading:
+                let hSize = headingFontSize(for: block.headingLevel)
+                let attr = build(block.text, size: hSize, isBold: true)
+                let mutable = NSMutableAttributedString(attributedString: attr)
+                let style = NSMutableParagraphStyle()
+                style.paragraphSpacing = isLastBlock ? 0 : 6
+                mutable.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: mutable.length))
+                doc.append(mutable)
+
+            case .blockquote:
+                let attr = build(block.text, size: 13.5, isItalic: true, color: .secondaryLabelColor)
+                let mutable = NSMutableAttributedString(attributedString: attr)
+                let style = NSMutableParagraphStyle()
+                style.firstLineHeadIndent = 10
+                style.headIndent = 10
+                style.paragraphSpacing = isLastBlock ? 0 : 8
+                mutable.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: mutable.length))
+                doc.append(mutable)
+
+            case .bulletList:
+                let items = extractBulletItems(from: block.text)
+                for (itemIdx, item) in items.enumerated() {
+                    if itemIdx > 0 {
+                        doc.append(NSAttributedString(string: "\n"))
+                    }
+                    let isFinalLine = isLastBlock && (itemIdx == items.count - 1)
+                    let line = NSMutableAttributedString()
+                    line.append(NSAttributedString(
+                        string: "•\t",
+                        attributes: [
+                            .font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
+                            .foregroundColor: NSColor.labelColor.withAlphaComponent(0.75)
+                        ]
+                    ))
+                    line.append(build(item, size: 13.5))
+                    let style = NSMutableParagraphStyle()
+                    style.firstLineHeadIndent = 0
+                    style.headIndent = 15
+                    style.tabStops = [NSTextTab(textAlignment: .left, location: 15)]
+                    style.paragraphSpacing = isFinalLine ? 0 : (itemIdx == items.count - 1 ? 8 : 3.5)
+                    line.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: line.length))
+                    doc.append(line)
+                }
+
+            case .orderedList:
+                let pairs = extractOrderedItems(from: block.text)
+                for (itemIdx, pair) in pairs.enumerated() {
+                    if itemIdx > 0 {
+                        doc.append(NSAttributedString(string: "\n"))
+                    }
+                    let isFinalLine = isLastBlock && (itemIdx == pairs.count - 1)
+                    let line = NSMutableAttributedString()
+                    line.append(NSAttributedString(
+                        string: "\(pair.prefix)\t",
+                        attributes: [
+                            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                            .foregroundColor: NSColor.labelColor.withAlphaComponent(0.78)
+                        ]
+                    ))
+                    line.append(build(pair.body, size: 13.5))
+                    let style = NSMutableParagraphStyle()
+                    style.firstLineHeadIndent = 0
+                    style.headIndent = 21
+                    style.tabStops = [NSTextTab(textAlignment: .left, location: 21)]
+                    style.paragraphSpacing = isFinalLine ? 0 : (itemIdx == pairs.count - 1 ? 8 : 3.5)
+                    line.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: line.length))
+                    doc.append(line)
+                }
+
+            default:
+                let attr = build(block.text, size: 13.5)
+                let mutable = NSMutableAttributedString(attributedString: attr)
+                let style = NSMutableParagraphStyle()
+                style.paragraphSpacing = isLastBlock ? 0 : 8
+                mutable.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: mutable.length))
+                doc.append(mutable)
+            }
+        }
+
+        return doc
+    }
+
+    private static func headingFontSize(for level: Int) -> CGFloat {
+        switch level {
+        case 1: return 17.5
+        case 2: return 15.5
+        case 3: return 14.5
+        default: return 13.5
+        }
+    }
+
+    private static func extractBulletItems(from text: String) -> [String] {
+        text
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
+                    return String(trimmed.dropFirst(2))
+                }
+                return trimmed
+            }
+    }
+
+    private static func extractOrderedItems(from text: String) -> [(prefix: String, body: String)] {
+        text
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if let spaceIdx = trimmed.firstIndex(of: " ") {
+                    let prefix = String(trimmed[..<spaceIdx])
+                    let body = String(trimmed[trimmed.index(after: spaceIdx)...])
+                    return (prefix, body)
+                }
+                return ("•", trimmed)
+            }
+    }
+
     static func build(
         _ input: String,
         size: CGFloat,
@@ -343,11 +594,111 @@ enum InlineRichTextBuilder {
                 }
             }
 
+            // 8. Bare Unicode math operator scripts (e.g. ∑_(n=1)^∞, ∫_0^1)
+            if ch == "∑" || ch == "∏" || ch == "∫" || ch == "∬" || ch == "∭" || ch == "∮" {
+                let afterOp = input.index(after: idx)
+                if afterOp < input.endIndex && (input[afterOp] == "_" || input[afterOp] == "^") {
+                    flushPlain()
+                    output.append(NSAttributedString(
+                        string: String(ch),
+                        attributes: makeAttributes(
+                            size: size,
+                            bold: isBold,
+                            italic: false,
+                            strike: isStrike,
+                            baselineOffset: baselineOffset,
+                            color: color,
+                            serif: true
+                        )
+                    ))
+                    var scan = afterOp
+                    var sawSub = false
+                    var sawSup = false
+                    while scan < input.endIndex {
+                        let marker = input[scan]
+                        if marker == "_" && !sawSub {
+                            sawSub = true
+                            let (scriptBody, nextPos) = readBareScriptToken(in: input, from: input.index(after: scan))
+                            if !scriptBody.isEmpty {
+                                appendRichSegments(
+                                    scriptBody,
+                                    to: output,
+                                    size: max(8.5, size * 0.72),
+                                    isBold: isBold,
+                                    isItalic: isItalic,
+                                    isStrike: isStrike,
+                                    baselineOffset: baselineOffset - size * 0.22,
+                                    color: color,
+                                    codeColor: codeColor,
+                                    depth: depth + 1
+                                )
+                            }
+                            scan = nextPos
+                        } else if marker == "^" && !sawSup {
+                            sawSup = true
+                            let (scriptBody, nextPos) = readBareScriptToken(in: input, from: input.index(after: scan))
+                            if !scriptBody.isEmpty {
+                                appendRichSegments(
+                                    scriptBody,
+                                    to: output,
+                                    size: max(8.5, size * 0.72),
+                                    isBold: isBold,
+                                    isItalic: isItalic,
+                                    isStrike: isStrike,
+                                    baselineOffset: baselineOffset + size * 0.34,
+                                    color: color,
+                                    codeColor: codeColor,
+                                    depth: depth + 1
+                                )
+                            }
+                            scan = nextPos
+                        } else {
+                            break
+                        }
+                    }
+                    idx = scan
+                    continue
+                }
+            }
+
             plainBuffer.append(ch)
             idx = input.index(after: idx)
         }
 
         flushPlain()
+    }
+
+    private static func readBareScriptToken(in s: String, from start: String.Index) -> (String, String.Index) {
+        guard start < s.endIndex else { return ("", start) }
+        if s[start] == "(" {
+            var depth = 0
+            var i = start
+            let contentStart = s.index(after: start)
+            while i < s.endIndex {
+                if s[i] == "(" {
+                    depth += 1
+                } else if s[i] == ")" {
+                    depth -= 1
+                    if depth == 0 {
+                        return (String(s[contentStart..<i]), s.index(after: i))
+                    }
+                }
+                i = s.index(after: i)
+            }
+            return (String(s[contentStart...]), s.endIndex)
+        }
+        if s[start] == "{" {
+            return readBracedGroup(in: s, from: start)
+        }
+        var end = start
+        while end < s.endIndex {
+            let c = s[end]
+            if c.isWhitespace || c == "^" || c == "_" || c == "," || c == "." {
+                break
+            }
+            end = s.index(after: end)
+        }
+        return (String(s[start..<end]), end)
     }
 
     // MARK: - Inline LaTeX Math Formatting

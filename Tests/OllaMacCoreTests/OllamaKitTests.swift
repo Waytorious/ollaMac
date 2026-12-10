@@ -390,6 +390,62 @@ struct OllamaKitTests {
         #expect(parsedTags[2].sizeDescription == "7.7GB - 8.0GB")
     }
 
+    @Test func exportConversationMarkdownFormatting() async throws {
+        let store = try ChatStore(path: ":memory:")
+        let conv = ConversationRecord(id: "conv-md", title: "Calculus Review", modelName: "gemma3:4b", createdAt: 1000, updatedAt: 2000)
+        try store.upsertConversation(conv)
+        try store.insertMessage(MessageRecord(
+            id: "u1",
+            conversationId: "conv-md",
+            role: "user",
+            content: "Explain the integral.",
+            modelName: "gemma3:4b",
+            replyToMessageId: "a0",
+            replyQuote: "Integral of x^2",
+            createdAt: 1100,
+            sequence: 1
+        ))
+        try store.insertMessage(MessageRecord(
+            id: "a1",
+            conversationId: "conv-md",
+            role: "assistant",
+            content: "The antiderivative is $x^3 / 3 + C$.",
+            modelName: "gemma3:4b",
+            createdAt: 1200,
+            sequence: 2
+        ))
+
+        let markdown = await MainActor.run {
+            let controller = ChatController(store: store)
+            return controller.exportConversationMarkdown(id: "conv-md")
+        }
+        let doc = try #require(markdown)
+        #expect(doc.contains("# Calculus Review"))
+        #expect(doc.contains("- Model: `gemma3:4b`"))
+        #expect(doc.contains("## You"))
+        #expect(doc.contains("> Integral of x^2"))
+        #expect(doc.contains("Explain the integral."))
+        #expect(doc.contains("## gemma3:4b"))
+        #expect(doc.contains("The antiderivative is $x^3 / 3 + C$."))
+    }
+
+    @Test func modelPullStateSpeedAndETAFormatting() {
+        let state = ModelPullState(
+            modelName: "gemma4:e4b",
+            status: "downloading",
+            completedBytes: 50 * 1024 * 1024,
+            totalBytes: 150 * 1024 * 1024,
+            bytesPerSecond: 10 * 1024 * 1024
+        )
+        let formatted = state.formattedSpeedAndETA
+        #expect(formatted != nil)
+        #expect(formatted?.contains("/s") == true)
+        #expect(formatted?.contains("left") == true)
+
+        let idle = ModelPullState(modelName: "gemma4:e4b", status: "pulling", completedBytes: 0, totalBytes: 0)
+        #expect(idle.formattedSpeedAndETA == nil)
+    }
+
     // MARK: - Test Fixtures
 
     private func makeTempDir() throws -> URL {

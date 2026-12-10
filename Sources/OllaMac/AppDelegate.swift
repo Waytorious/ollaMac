@@ -200,6 +200,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func exportChatAction(_ sender: Any?) {
+        showMainWindow()
+        guard let convId = chatController.selectedConversationId else { return }
+        ConversationExporter.exportConversation(id: convId, controller: chatController)
+    }
+
     @objc private func focusSearchAction(_ sender: Any?) {
         showMainWindow()
         DispatchQueue.main.async {
@@ -272,6 +278,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let newChatItem = NSMenuItem(title: "New Chat", action: #selector(newChatAction(_:)), keyEquivalent: "n")
         newChatItem.target = self
         fileMenu.addItem(newChatItem)
+        let exportItem = NSMenuItem(title: "Export Chat as Markdown…", action: #selector(exportChatAction(_:)), keyEquivalent: "E")
+        exportItem.keyEquivalentModifierMask = [.command, .shift]
+        exportItem.target = self
+        fileMenu.addItem(exportItem)
         fileMenu.addItem(NSMenuItem.separator())
         fileMenu.addItem(NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
         fileMenuItem.submenu = fileMenu

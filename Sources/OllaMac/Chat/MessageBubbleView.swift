@@ -7,8 +7,7 @@ struct MessageBubbleView: View {
     let attachments: [AttachmentRecord]
     let showTail: Bool
     let isStreaming: Bool
-    let isWaitingForFirstToken: Bool
-    let streamingBlocks: [MarkdownBlock]
+    let streamingState: StreamingSessionState
     let maxContentWidth: CGFloat
     let referencedMessage: MessageRecord?
     let isHighlighted: Bool
@@ -20,30 +19,12 @@ struct MessageBubbleView: View {
     let onEditAndResend: (() -> Void)?
     let onDelete: () -> Void
 
-    @State private var isHoveringRow = false
-    @State private var didCopy = false
-
     private var isOutgoing: Bool {
         message.role == "user"
     }
 
     private var canInteract: Bool {
         !isStreaming && (!message.content.isEmpty || !attachments.isEmpty)
-    }
-
-    private var renderedBlocks: [MarkdownBlock] {
-        if isStreaming {
-            return streamingBlocks
-        }
-        let parser = IncrementalMarkdownParser()
-        if !message.thinking.isEmpty {
-            parser.appendThinking(message.thinking)
-        }
-        if !message.content.isEmpty {
-            parser.append(message.content)
-        }
-        parser.finish()
-        return parser.blocks
     }
 
     private var referencedSenderLabel: String {
@@ -77,9 +58,7 @@ struct MessageBubbleView: View {
                     }
                 }
 
-                if !isOutgoing && isStreaming && isWaitingForFirstToken && streamingBlocks.isEmpty {
-                    TypingIndicatorView()
-                } else if isOutgoing {
+                if isOutgoing {
                     if !message.content.isEmpty || !message.replyQuote.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             if !message.replyQuote.isEmpty {
@@ -96,17 +75,11 @@ struct MessageBubbleView: View {
                             }
 
                             if !message.content.isEmpty {
-                                SelectableRichText(
-                                    attributedString: NSAttributedString(
-                                        string: message.content,
-                                        attributes: [
-                                            .font: NSFont.systemFont(ofSize: 13.5),
-                                            .foregroundColor: NSColor.white
-                                        ]
-                                    ),
-                                    maxWidth: max(120, maxContentWidth - 34),
-                                    onQuoteSelection: nil
-                                )
+                                Text(message.content)
+                                    .font(.system(size: 13.5))
+                                    .foregroundColor(AppTheme.outgoingText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .selectableTextIfAvailable()
                             }
                         }
                         .padding(.leading, 13)
@@ -117,8 +90,15 @@ struct MessageBubbleView: View {
                                 .fill(AppTheme.outgoingBubble)
                         )
                     }
+                } else if isStreaming {
+                    StreamingAssistantContentView(
+                        messageId: message.id,
+                        streamingState: streamingState,
+                        showTail: showTail,
+                        maxContentWidth: max(120, maxContentWidth - 34)
+                    )
                 } else {
-                    let blocks = renderedBlocks
+                    let blocks = RichTextRenderCache.shared.parsedBlocks(for: message)
                     if !blocks.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             if !message.replyQuote.isEmpty {
@@ -135,10 +115,11 @@ struct MessageBubbleView: View {
                             }
 
                             MarkdownBlocksView(
+                                messageId: message.id,
                                 blocks: blocks,
                                 maxContentWidth: max(120, maxContentWidth - 34),
-                                isStreaming: isStreaming,
-                                onQuoteSelection: isStreaming ? nil : { selectedQuote in
+                                isStreaming: false,
+                                onQuoteSelection: { selectedQuote in
                                     onReply(selectedQuote)
                                 }
                             )
@@ -182,42 +163,103 @@ struct MessageBubbleView: View {
 
             if !isOutgoing {
                 if canInteract {
-                    assistantActionControls
+                    AssistantActionControlsView(
+                        messageContent: message.content,
+                        showRegenerateAlways: isLastAssistantMessage,
+                        onReply: { onReply(nil) },
+                        onRegenerate: onRegenerate
+                    )
                 }
 
                 Spacer(minLength: 70)
             }
-        }
-        .onHover { hovering in
-            isHoveringRow = hovering
         }
         .swipeToReply(enabled: canInteract) {
             onReply(nil)
         }
     }
 
-    private var assistantActionControls: some View {
-        HStack(spacing: 4) {
-            copyIconButton
+    private func copyMessageText() {
+        guard !message.content.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(message.content, forType: .string)
+    }
+}
 
-            Button(action: { onReply(nil) }) {
+private struct StreamingAssistantContentView: View {
+    let messageId: String
+    @ObservedObject var streamingState: StreamingSessionState
+    let showTail: Bool
+    let maxContentWidth: CGFloat
+
+    var body: some View {
+        if streamingState.isWaitingForFirstToken && streamingState.blocks.isEmpty {
+            TypingIndicatorView()
+        } else if !streamingState.blocks.isEmpty {
+            MarkdownBlocksView(
+                messageId: messageId,
+                blocks: streamingState.blocks,
+                maxContentWidth: maxContentWidth,
+                isStreaming: true,
+                onQuoteSelection: nil
+            )
+            .padding(.leading, showTail ? 19 : 13)
+            .padding(.trailing, 13)
+            .padding(.vertical, 10)
+            .background(
+                ChatBubbleShape(isOutgoing: false, showTail: showTail)
+                    .fill(AppTheme.incomingBubble)
+            )
+        }
+    }
+}
+
+private struct AssistantActionControlsView: View {
+    let messageContent: String
+    let showRegenerateAlways: Bool
+    let onReply: () -> Void
+    let onRegenerate: (() -> Void)?
+
+    @State private var isHovering = false
+    @State private var didCopy = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: copyMessageText) {
+                Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(didCopy ? Color(NSColor.systemGreen) : Color(NSColor.secondaryLabelColor))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Circle()
+                            .fill(Color(NSColor.controlBackgroundColor).opacity(isHovering || didCopy ? 0.9 : 0.55))
+                    )
+                    .overlay(
+                        Circle()
+                            .stroke(AppTheme.hairline.opacity(isHovering || didCopy ? 0.55 : 0.3), lineWidth: 0.5)
+                    )
+            }
+            .buttonStyle(PlainButtonStyle())
+            .help("Copy Message")
+
+            Button(action: onReply) {
                 Image(systemName: "arrowshape.turn.up.left")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(Color(NSColor.secondaryLabelColor))
                     .frame(width: 24, height: 24)
                     .background(
                         Circle()
-                            .fill(Color(NSColor.controlBackgroundColor).opacity(isHoveringRow ? 0.9 : 0.55))
+                            .fill(Color(NSColor.controlBackgroundColor).opacity(isHovering ? 0.9 : 0.55))
                     )
                     .overlay(
                         Circle()
-                            .stroke(AppTheme.hairline.opacity(isHoveringRow ? 0.55 : 0.3), lineWidth: 0.5)
+                            .stroke(AppTheme.hairline.opacity(isHovering ? 0.55 : 0.3), lineWidth: 0.5)
                     )
             }
             .buttonStyle(PlainButtonStyle())
             .help("Reply to Message")
 
-            if isHoveringRow || isLastAssistantMessage, let onRegenerate {
+            if (isHovering || showRegenerateAlways), let onRegenerate {
                 Button(action: onRegenerate) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10.5, weight: .medium))
@@ -236,33 +278,17 @@ struct MessageBubbleView: View {
                 .help("Regenerate Response")
             }
         }
-        .opacity(isHoveringRow || didCopy ? 1.0 : 0.72)
+        .opacity(isHovering || didCopy ? 1.0 : 0.72)
         .padding(.bottom, 2)
-    }
-
-    private var copyIconButton: some View {
-        Button(action: copyMessageText) {
-            Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(didCopy ? Color(NSColor.systemGreen) : Color(NSColor.secondaryLabelColor))
-                .frame(width: 24, height: 24)
-                .background(
-                    Circle()
-                        .fill(Color(NSColor.controlBackgroundColor).opacity(isHoveringRow || didCopy ? 0.9 : 0.55))
-                )
-                .overlay(
-                    Circle()
-                        .stroke(AppTheme.hairline.opacity(isHoveringRow || didCopy ? 0.55 : 0.3), lineWidth: 0.5)
-                )
+        .onHover { hovering in
+            isHovering = hovering
         }
-        .buttonStyle(PlainButtonStyle())
-        .help("Copy Message")
     }
 
     private func copyMessageText() {
-        guard !message.content.isEmpty else { return }
+        guard !messageContent.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(message.content, forType: .string)
+        NSPasteboard.general.setString(messageContent, forType: .string)
         didCopy = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
             didCopy = false
@@ -313,22 +339,13 @@ private struct AttachmentChipRow: View {
     let isOutgoing: Bool
     let onQuickLook: () -> Void
 
+    @State private var loadedImageThumb: NSImage?
     @State private var videoThumbnail: NSImage?
 
     var body: some View {
         Group {
-            if attachment.kind == AttachmentKind.image.rawValue,
-               let nsImage = NSImage(contentsOfFile: attachment.storagePath) {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(maxWidth: 250, maxHeight: 190)
-                    .clipped()
-                    .cornerRadius(12)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(AppTheme.hairline.opacity(0.4), lineWidth: 0.5)
-                    )
+            if attachment.kind == AttachmentKind.image.rawValue {
+                imageCard
             } else if attachment.kind == AttachmentKind.video.rawValue {
                 videoCard
             } else {
@@ -345,6 +362,39 @@ private struct AttachmentChipRow: View {
             }
         }
         .help("Click to preview \(attachment.filename)")
+    }
+
+    private var imageCard: some View {
+        ZStack {
+            if let nsImage = loadedImageThumb ?? AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storagePath) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(maxWidth: 250, maxHeight: 190)
+                    .clipped()
+                    .cornerRadius(12)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(AppTheme.hairline.opacity(0.4), lineWidth: 0.5)
+                    )
+            } else {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(AppTheme.cardBackground)
+                    .frame(width: 180, height: 120)
+                    .overlay(
+                        Image(systemName: "photo")
+                            .font(.system(size: 24))
+                            .foregroundColor(.secondary)
+                    )
+            }
+        }
+        .onAppear {
+            if loadedImageThumb == nil && AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storagePath) == nil {
+                Task { @MainActor in
+                    loadedImageThumb = await AttachmentMediaHelper.shared.loadImageThumbnail(path: attachment.storagePath)
+                }
+            }
+        }
     }
 
     private var videoCard: some View {

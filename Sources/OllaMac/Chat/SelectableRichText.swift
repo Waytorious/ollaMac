@@ -1,9 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// Read-only selectable AppKit text view with tight intrinsic wrapping and optional
-/// selection-driven Quote action on macOS 11 through macOS 27.
+/// Read-only selectable AppKit text view backed by cached attributed layout measurement
+/// and optional selection-driven Quote action on macOS 11 through macOS 27.
 struct SelectableRichText: View {
+    let cacheKey: String
     let attributedString: NSAttributedString
     let maxWidth: CGFloat
     let onQuoteSelection: ((String) -> Void)?
@@ -12,12 +13,17 @@ struct SelectableRichText: View {
     @State private var selectionRect: CGRect = .zero
 
     private var measuredSize: CGSize {
-        Self.measure(attributedString: attributedString, maxWidth: max(40, maxWidth))
+        RichTextRenderCache.shared.measuredSize(
+            forKey: cacheKey,
+            attributedString: attributedString,
+            maxWidth: max(40, maxWidth)
+        )
     }
 
     var body: some View {
         let size = measuredSize
         SelectableTextRepresentable(
+            cacheKey: cacheKey,
             attributedString: attributedString,
             targetSize: size,
             onQuoteSelection: onQuoteSelection,
@@ -33,7 +39,8 @@ struct SelectableRichText: View {
     @ViewBuilder
     private var quoteFloatingPill: some View {
         if let onQuoteSelection, !selectedText.isEmpty {
-            let maxX = max(8, measuredSize.width - 70)
+            let size = measuredSize
+            let maxX = max(8, size.width - 70)
             let pillX = min(max(selectionRect.midX - 30, 0), maxX)
             let pillY = max(-28, selectionRect.minY - 28)
 
@@ -64,27 +71,10 @@ struct SelectableRichText: View {
             .help("Quote selected text in reply")
         }
     }
-
-    private static func measure(attributedString: NSAttributedString, maxWidth: CGFloat) -> CGSize {
-        if attributedString.length == 0 {
-            return CGSize(width: 1, height: 16)
-        }
-        let storage = NSTextStorage(attributedString: attributedString)
-        let lm = NSLayoutManager()
-        let tc = NSTextContainer(size: NSSize(width: maxWidth, height: .greatestFiniteMagnitude))
-        tc.lineFragmentPadding = 0
-        lm.addTextContainer(tc)
-        storage.addLayoutManager(lm)
-        lm.ensureLayout(for: tc)
-        let rect = lm.usedRect(for: tc)
-        return CGSize(
-            width: min(maxWidth, ceil(rect.width) + 2),
-            height: max(14, ceil(rect.height))
-        )
-    }
 }
 
 private struct SelectableTextRepresentable: NSViewRepresentable {
+    let cacheKey: String
     let attributedString: NSAttributedString
     let targetSize: CGSize
     let onQuoteSelection: ((String) -> Void)?
@@ -101,6 +91,16 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
         textView.drawsBackground = false
         textView.isRichText = true
         textView.importsGraphics = false
+        textView.allowsUndo = false
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.isGrammarCheckingEnabled = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticLinkDetectionEnabled = false
+        textView.usesFindBar = false
+        textView.usesInspectorBar = false
+        textView.usesRuler = false
         textView.textContainerInset = .zero
         textView.textContainer?.lineFragmentPadding = 0
         textView.isVerticallyResizable = false
@@ -113,15 +113,23 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
             coordinator?.clearSelectionNotification()
         }
         textView.textStorage?.setAttributedString(attributedString)
+        context.coordinator.lastCacheKey = cacheKey
+        context.coordinator.lastContainerWidth = targetSize.width
         return textView
     }
 
     func updateNSView(_ nsView: BubbleNSTextView, context: Context) {
         context.coordinator.onSelectionChanged = onSelectionChanged
         nsView.onQuoteSelection = onQuoteSelection
-        nsView.textContainer?.containerSize = NSSize(width: targetSize.width, height: .greatestFiniteMagnitude)
 
-        if let storage = nsView.textStorage, !storage.isEqual(to: attributedString) {
+        var didChange = false
+        if abs(context.coordinator.lastContainerWidth - targetSize.width) > 0.5 {
+            nsView.textContainer?.containerSize = NSSize(width: targetSize.width, height: .greatestFiniteMagnitude)
+            context.coordinator.lastContainerWidth = targetSize.width
+            didChange = true
+        }
+
+        if context.coordinator.lastCacheKey != cacheKey, let storage = nsView.textStorage {
             let currentRange = nsView.selectedRange()
             storage.setAttributedString(attributedString)
             let clampedLoc = min(currentRange.location, storage.length)
@@ -129,12 +137,19 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
             if currentRange.length > 0 && clampedLen > 0 {
                 nsView.setSelectedRange(NSRange(location: clampedLoc, length: clampedLen))
             }
+            context.coordinator.lastCacheKey = cacheKey
+            didChange = true
         }
-        nsView.invalidateIntrinsicContentSize()
+
+        if didChange {
+            nsView.needsDisplay = true
+        }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var onSelectionChanged: (String, CGRect) -> Void
+        var lastCacheKey: String = ""
+        var lastContainerWidth: CGFloat = 0
 
         init(onSelectionChanged: @escaping (String, CGRect) -> Void) {
             self.onSelectionChanged = onSelectionChanged

@@ -1,10 +1,32 @@
 import AppKit
 import OllamaKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension Notification.Name {
     static let ollamacFocusSearch = Notification.Name("OllaMac.focusSearch")
     static let ollamacFocusComposer = Notification.Name("OllaMac.focusComposer")
+}
+
+@MainActor
+enum ConversationExporter {
+    static func exportConversation(id: String, controller: ChatController) {
+        guard let markdown = controller.exportConversationMarkdown(id: id) else { return }
+        let rawTitle = controller.conversations.first(where: { $0.id == id })?.title ?? "Conversation"
+        let sanitized = rawTitle
+            .components(separatedBy: CharacterSet(charactersIn: "/:\\?%*|\"<>"))
+            .joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let filename = (sanitized.isEmpty ? "Conversation" : sanitized) + ".md"
+
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = filename
+        panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        if panel.runModal() == .OK, let dest = panel.url {
+            try? Data(markdown.utf8).write(to: dest, options: .atomic)
+        }
+    }
 }
 
 struct SidebarView: View {
@@ -202,6 +224,9 @@ struct SidebarView: View {
                 renameDraft = conv.title
                 renamingConversation = conv
             },
+            onExport: {
+                ConversationExporter.exportConversation(id: conv.id, controller: chatController)
+            },
             onDelete: {
                 chatController.deleteConversation(id: conv.id)
             }
@@ -231,6 +256,7 @@ private struct ConversationRowView: View {
     let onSelect: () -> Void
     let onTogglePin: () -> Void
     let onRename: () -> Void
+    let onExport: () -> Void
     let onDelete: () -> Void
 
     private var avatarLetter: String {
@@ -294,6 +320,7 @@ private struct ConversationRowView: View {
         .contextMenu {
             Button(conversation.pinned ? "Unpin" : "Pin", action: onTogglePin)
             Button("Rename…", action: onRename)
+            Button("Export as Markdown…", action: onExport)
             Divider()
             Button("Delete", action: onDelete)
         }
@@ -378,6 +405,22 @@ private struct SidebarSearchField: NSViewRepresentable {
         func controlTextDidChange(_ obj: Notification) {
             guard let field = obj.object as? NSSearchField else { return }
             text = field.stringValue
+        }
+
+        func control(
+            _ control: NSControl,
+            textView: NSTextView,
+            doCommandBy commandSelector: Selector
+        ) -> Bool {
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                text = ""
+                if let field = control as? NSSearchField {
+                    field.stringValue = ""
+                }
+                control.window?.makeFirstResponder(nil)
+                return true
+            }
+            return false
         }
     }
 }

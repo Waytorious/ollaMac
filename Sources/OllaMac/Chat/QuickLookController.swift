@@ -45,6 +45,36 @@ final class QuickLookPreviewManager: NSObject, QLPreviewPanelDataSource, QLPrevi
 final class AttachmentMediaHelper: @unchecked Sendable {
     static let shared = AttachmentMediaHelper()
     private let videoThumbnailCache = NSCache<NSString, NSImage>()
+    private let imageThumbnailCache = NSCache<NSString, NSImage>()
+
+    func cachedImageThumbnail(for path: String) -> NSImage? {
+        imageThumbnailCache.object(forKey: path as NSString)
+    }
+
+    @MainActor
+    func loadImageThumbnail(path: String, maxPixelSize: Int = 520) async -> NSImage? {
+        if let cached = imageThumbnailCache.object(forKey: path as NSString) {
+            return cached
+        }
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let url = URL(fileURLWithPath: path)
+
+        let cgImage: CGImage? = await Task.detached(priority: .utility) {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }.value
+
+        guard let cgImage else { return nil }
+        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        imageThumbnailCache.setObject(nsImage, forKey: path as NSString)
+        return nsImage
+    }
 
     func fileIcon(for filename: String, path: String) -> NSImage {
         if FileManager.default.fileExists(atPath: path) {

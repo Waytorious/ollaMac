@@ -7,6 +7,7 @@ struct ComposerTextView: NSViewRepresentable {
     let placeholder: String
     let isDisabled: Bool
     let onSubmit: () -> Void
+    let onCancel: () -> Void
     let onPasteFileURLs: ([URL]) -> Void
     let onPasteImageData: (Data) -> Void
 
@@ -15,6 +16,7 @@ struct ComposerTextView: NSViewRepresentable {
             text: $text,
             dynamicHeight: $dynamicHeight,
             onSubmit: onSubmit,
+            onCancel: onCancel,
             onPasteFileURLs: onPasteFileURLs,
             onPasteImageData: onPasteImageData
         )
@@ -70,6 +72,7 @@ struct ComposerTextView: NSViewRepresentable {
         @Binding var text: String
         @Binding var dynamicHeight: CGFloat
         let onSubmit: () -> Void
+        let onCancel: () -> Void
         let onPasteFileURLs: ([URL]) -> Void
         let onPasteImageData: (Data) -> Void
         private var focusObserver: NSObjectProtocol?
@@ -78,12 +81,14 @@ struct ComposerTextView: NSViewRepresentable {
             text: Binding<String>,
             dynamicHeight: Binding<CGFloat>,
             onSubmit: @escaping () -> Void,
+            onCancel: @escaping () -> Void,
             onPasteFileURLs: @escaping ([URL]) -> Void,
             onPasteImageData: @escaping (Data) -> Void
         ) {
             _text = text
             _dynamicHeight = dynamicHeight
             self.onSubmit = onSubmit
+            self.onCancel = onCancel
             self.onPasteFileURLs = onPasteFileURLs
             self.onPasteImageData = onPasteImageData
         }
@@ -120,6 +125,10 @@ struct ComposerTextView: NSViewRepresentable {
                     return true
                 }
                 onSubmit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                onCancel()
                 return true
             }
             return false

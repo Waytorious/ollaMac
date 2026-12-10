@@ -11,11 +11,10 @@ struct ChatPaneView: View {
     let onOpenSettings: () -> Void
     let onRestartOllama: () -> Void
 
-    @State private var draftText: String = ""
-    @State private var stagedAttachments: [PreparedAttachment] = []
     @State private var attachmentNotice: String?
     @State private var replyTarget: ReplyTarget?
     @State private var editingMessage: MessageRecord?
+    @State private var pendingDroppedURLs: [URL] = []
     @State private var isDropTargeted: Bool = false
     @State private var highlightedMessageId: String?
 
@@ -38,13 +37,24 @@ struct ChatPaneView: View {
                 if shouldShowComposer {
                     ComposerView(
                         chatController: chatController,
-                        draftText: $draftText,
-                        stagedAttachments: $stagedAttachments,
                         replyTarget: $replyTarget,
                         editingMessage: $editingMessage,
-                        onAttachFiles: handleIncomingURLs,
-                        onPasteImageData: handlePastedImageData,
-                        onSend: sendDraft,
+                        pendingDroppedURLs: $pendingDroppedURLs,
+                        onNotice: { notice in
+                            attachmentNotice = notice
+                        },
+                        onSendMessage: { text, attachments in
+                            let reply = replyTarget
+                            replyTarget = nil
+                            Task { @MainActor in
+                                await chatController.sendMessage(text: text, attachments: attachments, replyTo: reply)
+                            }
+                        },
+                        onSubmitEdit: { editTarget, updatedText in
+                            Task { @MainActor in
+                                await chatController.editAndResend(userMessageId: editTarget.id, newText: updatedText)
+                            }
+                        },
                         onStop: { chatController.stopGenerating() }
                     )
                     .layoutPriority(1)
@@ -179,8 +189,10 @@ struct ChatPaneView: View {
 
     private var transcriptScrollView: some View {
         GeometryReader { geo in
-            let maxBubbleWidth = min(580, max(240, geo.size.width - 150))
+            let rawWidth = min(580, max(240, geo.size.width - 150))
+            let maxBubbleWidth = floor(rawWidth / 8.0) * 8.0
             let lastAssistantId = chatController.messages.last(where: { $0.role == "assistant" })?.id
+            let activeStreamingId = chatController.streamingState.messageId
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -195,7 +207,7 @@ struct ChatPaneView: View {
                             }
 
                             let isLastInGroup = isLastMessageInConsecutiveGroup(at: index)
-                            let isStreamingMsg = (msg.id == chatController.streamingMessageId)
+                            let isStreamingMsg = (msg.id == activeStreamingId)
                             let refMsg = msg.replyToMessageId.isEmpty
                                 ? nil
                                 : chatController.messages.first(where: { $0.id == msg.replyToMessageId })
@@ -205,8 +217,7 @@ struct ChatPaneView: View {
                                 attachments: chatController.attachmentsByMessageId[msg.id] ?? [],
                                 showTail: isLastInGroup,
                                 isStreaming: isStreamingMsg,
-                                isWaitingForFirstToken: isStreamingMsg && chatController.isWaitingForFirstToken,
-                                streamingBlocks: isStreamingMsg ? chatController.streamingBlocks : [],
+                                streamingState: chatController.streamingState,
                                 maxContentWidth: maxBubbleWidth,
                                 referencedMessage: refMsg,
                                 isHighlighted: highlightedMessageId == msg.id,
@@ -244,7 +255,6 @@ struct ChatPaneView: View {
                                     ? {
                                         replyTarget = nil
                                         editingMessage = msg
-                                        draftText = msg.content
                                         DispatchQueue.main.async {
                                             NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
                                         }
@@ -257,9 +267,11 @@ struct ChatPaneView: View {
                             .id(msg.id)
                         }
 
-                        Color.clear
-                            .frame(height: 8)
-                            .id("transcript-bottom")
+                        StreamingAutoScrollAnchor(streamingState: chatController.streamingState) {
+                            proxy.scrollTo("transcript-bottom", anchor: .bottom)
+                        }
+                        .frame(height: 8)
+                        .id("transcript-bottom")
                     }
                     .padding(.horizontal, 18)
                     .padding(.top, 12)
@@ -267,12 +279,6 @@ struct ChatPaneView: View {
                 }
                 .onChange(of: chatController.messages.count) { _ in
                     scrollToBottom(proxy: proxy, animated: true)
-                }
-                .onChange(of: chatController.streamingBlocks.count) { _ in
-                    scrollToBottom(proxy: proxy, animated: false)
-                }
-                .onChange(of: chatController.streamingBlocks.last?.version) { _ in
-                    scrollToBottom(proxy: proxy, animated: false)
                 }
                 .onChange(of: chatController.selectedConversationId) { _ in
                     scrollToBottom(proxy: proxy, animated: false)
@@ -306,72 +312,6 @@ struct ChatPaneView: View {
         return msgs[index + 1].role != msgs[index].role
     }
 
-    private func sendDraft() {
-        if let editTarget = editingMessage {
-            let updatedText = draftText
-            guard !updatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return
-            }
-            editingMessage = nil
-            draftText = ""
-            Task { @MainActor in
-                await chatController.editAndResend(userMessageId: editTarget.id, newText: updatedText)
-            }
-            return
-        }
-
-        let text = draftText
-        let attachments = stagedAttachments
-        let reply = replyTarget
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {
-            return
-        }
-        draftText = ""
-        stagedAttachments = []
-        replyTarget = nil
-        Task { @MainActor in
-            await chatController.sendMessage(text: text, attachments: attachments, replyTo: reply)
-        }
-    }
-
-    private func handleIncomingURLs(_ urls: [URL]) {
-        Task { @MainActor in
-            for url in urls {
-                guard let kind = AttachmentProcessor.classify(url: url) else {
-                    attachmentNotice = "Unsupported file type: \(url.lastPathComponent)."
-                    continue
-                }
-                if let model = chatController.selectedModel,
-                   case .unsupported(let reason) = model.supportStatus(for: kind) {
-                    attachmentNotice = reason
-                    continue
-                }
-                do {
-                    let prepared = try await chatController.attachmentProcessor.process(url: url)
-                    stagedAttachments.append(prepared)
-                } catch {
-                    attachmentNotice = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private func handlePastedImageData(_ data: Data) {
-        Task { @MainActor in
-            if let model = chatController.selectedModel,
-               case .unsupported(let reason) = model.supportStatus(for: .image) {
-                attachmentNotice = reason
-                return
-            }
-            do {
-                let prepared = try await chatController.attachmentProcessor.processImageData(data)
-                stagedAttachments.append(prepared)
-            } catch {
-                attachmentNotice = error.localizedDescription
-            }
-        }
-    }
-
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
         guard chatController.selectedConversationId != nil else { return false }
         var accepted = false
@@ -383,7 +323,7 @@ struct ChatPaneView: View {
                     return
                 }
                 DispatchQueue.main.async {
-                    handleIncomingURLs([url])
+                    pendingDroppedURLs.append(url)
                 }
             }
         }
@@ -473,6 +413,24 @@ private struct ZeroModelsWelcomeView: View {
                 .font(.system(size: 12))
         }
         .padding(24)
+    }
+}
+
+private struct StreamingAutoScrollAnchor: View {
+    @ObservedObject var streamingState: StreamingSessionState
+    let onScrollTick: () -> Void
+
+    @State private var lastScrollTimeNs: UInt64 = 0
+
+    var body: some View {
+        Color.clear
+            .onChange(of: streamingState.blocks.last?.version) { _ in
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now &- lastScrollTimeNs >= 45_000_000 {
+                    lastScrollTimeNs = now
+                    onScrollTick()
+                }
+            }
     }
 }
 

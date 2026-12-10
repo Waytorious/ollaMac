@@ -82,16 +82,7 @@ struct ModelPickerToolbarView: View {
             }
             .help("Choose Model")
 
-            if chatController.isWaitingForFirstToken {
-                HStack(spacing: 5) {
-                    ProgressView()
-                        .scaleEffect(0.55)
-                        .frame(width: 14, height: 14)
-                    Text("Loading model…")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                }
-            }
+            ModelLoadingIndicatorView(streamingState: chatController.streamingState)
         }
         .fixedSize()
     }
@@ -135,5 +126,22 @@ struct ModelPickerToolbarView: View {
         if model.capabilities.supportsThinking { tags.append("Thinking") }
         let suffix = tags.isEmpty ? model.formattedSize : "\(tags.joined(separator: " · ")) · \(model.formattedSize)"
         return "\(model.name) (\(suffix))"
+    }
+}
+
+private struct ModelLoadingIndicatorView: View {
+    @ObservedObject var streamingState: StreamingSessionState
+
+    var body: some View {
+        if streamingState.isWaitingForFirstToken {
+            HStack(spacing: 5) {
+                ProgressView()
+                    .scaleEffect(0.55)
+                    .frame(width: 14, height: 14)
+                Text("Loading model…")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+        }
     }
 }

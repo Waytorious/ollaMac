@@ -2,7 +2,22 @@ import AppKit
 import OllamaKit
 import SwiftUI
 
+private enum MarkdownRenderSegment: Identifiable {
+    case textRun(id: String, blocks: [MarkdownBlock])
+    case block(MarkdownBlock)
+
+    var id: String {
+        switch self {
+        case .textRun(let id, _):
+            return id
+        case .block(let blk):
+            return "blk-\(blk.id)"
+        }
+    }
+}
+
 struct MarkdownBlocksView: View {
+    let messageId: String
     let blocks: [MarkdownBlock]
     let maxContentWidth: CGFloat
     let isStreaming: Bool
@@ -11,139 +26,129 @@ struct MarkdownBlocksView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let _ = colorScheme
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(blocks) { block in
-                MarkdownBlockItemView(
-                    block: block,
-                    maxContentWidth: maxContentWidth,
-                    isStreaming: isStreaming && !block.isClosed,
-                    onQuoteSelection: onQuoteSelection
-                )
+        let schemeTag = colorScheme == .dark ? "d" : "l"
+        if isStreaming {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(blocks) { block in
+                    StreamingMarkdownBlockItemView(
+                        block: block,
+                        isBlockStreaming: !block.isClosed
+                    )
+                }
+            }
+        } else {
+            let segments = groupIntoRenderSegments(blocks)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(segments) { segment in
+                    switch segment {
+                    case .textRun(let runKey, let runBlocks):
+                        let fullKey = "\(messageId)|\(schemeTag)|\(runKey)"
+                        let doc = RichTextRenderCache.shared.coalescedDocument(for: runBlocks, cacheKey: fullKey)
+                        SelectableRichText(
+                            cacheKey: fullKey,
+                            attributedString: doc,
+                            maxWidth: maxContentWidth,
+                            onQuoteSelection: onQuoteSelection
+                        )
+
+                    case .block(let block):
+                        SpecialMarkdownBlockView(block: block, isBlockStreaming: false)
+                    }
+                }
             }
         }
     }
+
+    private func groupIntoRenderSegments(_ blocks: [MarkdownBlock]) -> [MarkdownRenderSegment] {
+        var segments: [MarkdownRenderSegment] = []
+        var currentTextRun: [MarkdownBlock] = []
+
+        func flushTextRun() {
+            guard !currentTextRun.isEmpty else { return }
+            let key = currentTextRun.map { "\($0.id):\($0.version)" }.joined(separator: ",")
+            segments.append(.textRun(id: key, blocks: currentTextRun))
+            currentTextRun.removeAll(keepingCapacity: true)
+        }
+
+        for block in blocks {
+            switch block.kind {
+            case .paragraph, .heading, .bulletList, .orderedList, .blockquote:
+                currentTextRun.append(block)
+            case .thinking, .mathBlock, .codeBlock, .horizontalRule:
+                flushTextRun()
+                segments.append(.block(block))
+            }
+        }
+        flushTextRun()
+        return segments
+    }
 }
 
-private struct MarkdownBlockItemView: View {
+/// Lightweight pure-SwiftUI block renderer used only during active 120Hz streaming
+/// (avoids spawning or mutating AppKit NSTextView instances on every token).
+private struct StreamingMarkdownBlockItemView: View {
     let block: MarkdownBlock
-    let maxContentWidth: CGFloat
-    let isStreaming: Bool
-    let onQuoteSelection: ((String) -> Void)?
+    let isBlockStreaming: Bool
 
     var body: some View {
         switch block.kind {
-        case .thinking:
-            ThinkingBlockView(text: block.text, isStreaming: isStreaming)
-
-        case .mathBlock:
-            DisplayMathBlockView(latex: block.text)
+        case .thinking, .mathBlock, .codeBlock, .horizontalRule:
+            SpecialMarkdownBlockView(block: block, isBlockStreaming: isBlockStreaming)
 
         case .heading:
-            SelectableRichText(
-                attributedString: InlineRichTextBuilder.build(block.text, size: headingSize, isBold: true),
-                maxWidth: maxContentWidth,
-                onQuoteSelection: onQuoteSelection
-            )
-
-        case .codeBlock:
-            CodeBlockView(language: block.language, code: block.text)
+            Text(block.text)
+                .font(.system(size: headingSize, weight: .bold))
+                .foregroundColor(Color(NSColor.labelColor))
+                .fixedSize(horizontal: false, vertical: true)
 
         case .blockquote:
             HStack(alignment: .top, spacing: 8) {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(Color.accentColor.opacity(0.75))
                     .frame(width: 3)
-                SelectableRichText(
-                    attributedString: InlineRichTextBuilder.build(
-                        block.text,
-                        size: 13.5,
-                        color: .secondaryLabelColor
-                    ),
-                    maxWidth: max(80, maxContentWidth - 11),
-                    onQuoteSelection: onQuoteSelection
-                )
+                Text(block.text)
+                    .font(.system(size: 13.5))
+                    .foregroundColor(Color(NSColor.secondaryLabelColor))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.vertical, 2)
 
-        case .bulletList:
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(bulletItems.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .top, spacing: 7) {
-                        Text("•")
-                            .font(.system(size: 13.5, weight: .bold))
-                            .foregroundColor(Color(NSColor.labelColor).opacity(0.75))
-                        SelectableRichText(
-                            attributedString: InlineRichTextBuilder.build(item, size: 13.5),
-                            maxWidth: max(80, maxContentWidth - 16),
-                            onQuoteSelection: onQuoteSelection
-                        )
-                    }
-                }
-            }
-
-        case .orderedList:
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(orderedItems.enumerated()), id: \.offset) { _, pair in
-                    HStack(alignment: .top, spacing: 6) {
-                        Text(pair.prefix)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(Color(NSColor.labelColor).opacity(0.75))
-                        SelectableRichText(
-                            attributedString: InlineRichTextBuilder.build(pair.body, size: 13.5),
-                            maxWidth: max(80, maxContentWidth - 26),
-                            onQuoteSelection: onQuoteSelection
-                        )
-                    }
-                }
-            }
-
-        case .horizontalRule:
-            Divider()
-                .padding(.vertical, 4)
-
-        case .paragraph:
-            SelectableRichText(
-                attributedString: InlineRichTextBuilder.build(block.text, size: 13.5),
-                maxWidth: maxContentWidth,
-                onQuoteSelection: onQuoteSelection
-            )
+        case .bulletList, .orderedList, .paragraph:
+            Text(block.text)
+                .font(.system(size: 13.5))
+                .foregroundColor(Color(NSColor.labelColor))
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private var headingSize: CGFloat {
         switch block.headingLevel {
-        case 1: return 18
-        case 2: return 16
+        case 1: return 17.5
+        case 2: return 15.5
         case 3: return 14.5
         default: return 13.5
         }
     }
+}
 
-    private var bulletItems: [String] {
-        block.text
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .map { line in
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
-                    return String(trimmed.dropFirst(2))
-                }
-                return trimmed
-            }
-    }
+private struct SpecialMarkdownBlockView: View {
+    let block: MarkdownBlock
+    let isBlockStreaming: Bool
 
-    private var orderedItems: [(prefix: String, body: String)] {
-        block.text
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .map { line in
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if let spaceIdx = trimmed.firstIndex(of: " ") {
-                    let prefix = String(trimmed[..<spaceIdx])
-                    let body = String(trimmed[trimmed.index(after: spaceIdx)...])
-                    return (prefix, body)
-                }
-                return ("•", trimmed)
-            }
+    var body: some View {
+        switch block.kind {
+        case .thinking:
+            ThinkingBlockView(text: block.text, isStreaming: isBlockStreaming)
+        case .mathBlock:
+            DisplayMathBlockView(latex: block.text)
+        case .codeBlock:
+            CodeBlockView(language: block.language, code: block.text)
+        case .horizontalRule:
+            Divider()
+                .padding(.vertical, 4)
+        default:
+            EmptyView()
+        }
     }
 }
 

@@ -81,9 +81,15 @@ struct ModelManagerView: View {
                 if pull.totalBytes > 0 {
                     let done = ByteCountFormatter.string(fromByteCount: pull.completedBytes, countStyle: .file)
                     let total = ByteCountFormatter.string(fromByteCount: pull.totalBytes, countStyle: .file)
-                    Text("\(done) / \(total)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.secondary)
+                    if let speed = pull.formattedSpeedAndETA {
+                        Text("\(done) / \(total) · \(speed)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text("\(done) / \(total)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
                 }
                 Button("Cancel") {
                     chatController.cancelPull()

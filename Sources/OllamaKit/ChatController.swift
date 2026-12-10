@@ -50,11 +50,56 @@ public struct ModelPullState: Equatable, Sendable {
     public let status: String
     public let completedBytes: Int64
     public let totalBytes: Int64
+    public let bytesPerSecond: Double
+
+    public init(
+        modelName: String,
+        status: String,
+        completedBytes: Int64,
+        totalBytes: Int64,
+        bytesPerSecond: Double = 0
+    ) {
+        self.modelName = modelName
+        self.status = status
+        self.completedBytes = completedBytes
+        self.totalBytes = totalBytes
+        self.bytesPerSecond = bytesPerSecond
+    }
 
     public var fractionCompleted: Double {
         guard totalBytes > 0 else { return 0 }
         return min(1.0, max(0.0, Double(completedBytes) / Double(totalBytes)))
     }
+
+    public var formattedSpeedAndETA: String? {
+        guard bytesPerSecond > 1024 else { return nil }
+        let speedStr = ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .file) + "/s"
+        guard totalBytes > completedBytes else { return speedStr }
+        let remainingSeconds = max(1, Int((Double(totalBytes - completedBytes) / bytesPerSecond).rounded()))
+        let etaStr: String
+        if remainingSeconds >= 3600 {
+            let hrs = remainingSeconds / 3600
+            let mins = (remainingSeconds % 3600) / 60
+            etaStr = "~\(hrs)h \(mins)m left"
+        } else if remainingSeconds >= 60 {
+            let mins = remainingSeconds / 60
+            let secs = remainingSeconds % 60
+            etaStr = "~\(mins)m \(secs)s left"
+        } else {
+            etaStr = "~\(remainingSeconds)s left"
+        }
+        return "\(speedStr) · \(etaStr)"
+    }
+}
+
+@MainActor
+public final class StreamingSessionState: ObservableObject {
+    @Published public var messageId: String?
+    @Published public var blocks: [MarkdownBlock] = []
+    @Published public var thinking: String = ""
+    @Published public var isWaitingForFirstToken: Bool = false
+
+    public init() {}
 }
 
 @MainActor
@@ -69,10 +114,15 @@ public final class ChatController: ObservableObject {
     @Published public var selectedModelName: String = ""
 
     @Published public private(set) var isGenerating: Bool = false
-    @Published public private(set) var isWaitingForFirstToken: Bool = false
-    @Published public private(set) var streamingMessageId: String?
-    @Published public private(set) var streamingBlocks: [MarkdownBlock] = []
-    @Published public private(set) var streamingThinking: String = ""
+
+    /// Isolated observable state updated up to 120 Hz during token generation so
+    /// unrelated views (sidebar, toolbar, composer, older messages) never re-render per token.
+    public let streamingState = StreamingSessionState()
+
+    public var isWaitingForFirstToken: Bool { streamingState.isWaitingForFirstToken }
+    public var streamingMessageId: String? { streamingState.messageId }
+    public var streamingBlocks: [MarkdownBlock] { streamingState.blocks }
+    public var streamingThinking: String { streamingState.thinking }
 
     @Published public private(set) var pullState: ModelPullState?
     @Published public var lastError: String?
@@ -165,16 +215,43 @@ public final class ChatController: ObservableObject {
 
         let task = Task { [weak self] in
             guard let self else { return }
+            var sampleTimeNs = DispatchTime.now().uptimeNanoseconds
+            var sampleBytes: Int64 = 0
+            var smoothedRate: Double = 0
+            var lastPublishNs: UInt64 = 0
+            var lastStatus: String = ""
+
             do {
                 for try await event in client.pullModel(name: trimmed) {
                     if Task.isCancelled { break }
                     if case .pullProgress(let status, _, let completed, let total) = event {
-                        self.pullState = ModelPullState(
-                            modelName: trimmed,
-                            status: status,
-                            completedBytes: completed,
-                            totalBytes: total
-                        )
+                        let nowNs = DispatchTime.now().uptimeNanoseconds
+                        let elapsedSec = Double(nowNs &- sampleTimeNs) / 1_000_000_000.0
+                        if completed > sampleBytes && elapsedSec >= 0.3 {
+                            let instantRate = Double(completed - sampleBytes) / elapsedSec
+                            smoothedRate = smoothedRate > 0
+                                ? (smoothedRate * 0.65 + instantRate * 0.35)
+                                : instantRate
+                            sampleTimeNs = nowNs
+                            sampleBytes = completed
+                        } else if completed < sampleBytes {
+                            sampleTimeNs = nowNs
+                            sampleBytes = completed
+                            smoothedRate = 0
+                        }
+
+                        let doneLayer = total > 0 && completed >= total
+                        if status != lastStatus || doneLayer || (nowNs &- lastPublishNs) >= 100_000_000 {
+                            lastStatus = status
+                            lastPublishNs = nowNs
+                            self.pullState = ModelPullState(
+                                modelName: trimmed,
+                                status: status,
+                                completedBytes: completed,
+                                totalBytes: total,
+                                bytesPerSecond: smoothedRate
+                            )
+                        }
                     }
                 }
                 if !Task.isCancelled {
@@ -326,6 +403,49 @@ public final class ChatController: ObservableObject {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         return (try? store.search(query: trimmed, limit: 50)) ?? []
+    }
+
+    public func exportConversationMarkdown(id: String) -> String? {
+        let conv = conversations.first(where: { $0.id == id })
+            ?? (try? store.listConversations().first(where: { $0.id == id }))
+        guard let conv,
+              let exportedMessages = try? store.listMessages(conversationId: id) else {
+            return nil
+        }
+
+        var lines: [String] = []
+        lines.append("# \(conv.title)")
+        lines.append("")
+        if !conv.modelName.isEmpty {
+            lines.append("- Model: `\(conv.modelName)`")
+        }
+        let createdDate = Date(timeIntervalSince1970: TimeInterval(conv.createdAt) / 1000.0)
+        lines.append("- Created: \(ISO8601DateFormatter().string(from: createdDate))")
+        lines.append("")
+
+        for msg in exportedMessages {
+            let roleHeading: String
+            if msg.role == "user" {
+                roleHeading = "## You"
+            } else {
+                roleHeading = msg.modelName.isEmpty ? "## Assistant" : "## \(msg.modelName)"
+            }
+            lines.append(roleHeading)
+            lines.append("")
+            if !msg.replyQuote.isEmpty {
+                let quoteLines = msg.replyQuote
+                    .split(separator: "\n", omittingEmptySubsequences: false)
+                    .map { "> \($0)" }
+                    .joined(separator: "\n")
+                lines.append(quoteLines)
+                lines.append("")
+            }
+            if !msg.content.isEmpty {
+                lines.append(msg.content)
+                lines.append("")
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     // MARK: - Chat Streaming
@@ -524,10 +644,10 @@ public final class ChatController: ObservableObject {
         }
 
         isGenerating = true
-        isWaitingForFirstToken = true
-        streamingMessageId = assistantMessage.id
-        streamingBlocks = []
-        streamingThinking = ""
+        streamingState.isWaitingForFirstToken = true
+        streamingState.messageId = assistantMessage.id
+        streamingState.blocks = []
+        streamingState.thinking = ""
         lastError = nil
 
         let thinkParam: Bool?
@@ -548,7 +668,7 @@ public final class ChatController: ObservableObject {
             var accumulatedContent = ""
             var accumulatedThinking = ""
             var lastPublishTime = DispatchTime.now().uptimeNanoseconds
-            let throttleIntervalNs: UInt64 = 16_000_000 // ~60 Hz UI refresh cap
+            let throttleIntervalNs: UInt64 = 8_000_000 // ~120 Hz ProMotion cap
 
             do {
                 for try await event in client.streamChat(
@@ -561,20 +681,20 @@ public final class ChatController: ObservableObject {
                     if Task.isCancelled { break }
                     if case .chatDelta(let contentDelta, let thinkingDelta, let done, _, _, _) = event {
                         if !thinkingDelta.isEmpty {
-                            isWaitingForFirstToken = false
+                            self.streamingState.isWaitingForFirstToken = false
                             accumulatedThinking.append(thinkingDelta)
                             mdParser.appendThinking(thinkingDelta)
                         }
                         if !contentDelta.isEmpty {
-                            isWaitingForFirstToken = false
+                            self.streamingState.isWaitingForFirstToken = false
                             accumulatedContent.append(contentDelta)
                             mdParser.append(contentDelta)
                         }
 
                         let nowNs = DispatchTime.now().uptimeNanoseconds
                         if done || nowNs - lastPublishTime >= throttleIntervalNs {
-                            self.streamingThinking = accumulatedThinking
-                            self.streamingBlocks = mdParser.blocks
+                            self.streamingState.thinking = accumulatedThinking
+                            self.streamingState.blocks = mdParser.blocks
                             lastPublishTime = nowNs
                         }
                     }
@@ -587,8 +707,8 @@ public final class ChatController: ObservableObject {
 
             mdParser.finish()
             let finalBlocks = mdParser.blocks
-            self.streamingBlocks = finalBlocks
-            self.streamingThinking = accumulatedThinking
+            self.streamingState.blocks = finalBlocks
+            self.streamingState.thinking = accumulatedThinking
 
             // Extract thinking from <think>...</think> blocks if model emitted inline tags.
             var persistedThinking = accumulatedThinking
@@ -608,8 +728,8 @@ public final class ChatController: ObservableObject {
                 updatedAt: Self.nowMs()
             )
             self.isGenerating = false
-            self.isWaitingForFirstToken = false
-            self.streamingMessageId = nil
+            self.streamingState.isWaitingForFirstToken = false
+            self.streamingState.messageId = nil
             self.loadMessagesAndAttachments(for: convId)
             if let updatedConvs = try? self.store.listConversations() {
                 self.conversations = updatedConvs

@@ -73,57 +73,69 @@ private struct SwipeScrollMonitorRepresentable: NSViewRepresentable {
     }
 }
 
-private final class SwipeTrackerNSView: NSView {
+private struct UncheckedEventBox: @unchecked Sendable {
+    let event: NSEvent
+}
+
+@MainActor
+private final class SwipeMonitorCenter {
+    static let shared = SwipeMonitorCenter()
+
     enum AxisLock {
         case horizontal
         case vertical
     }
 
-    var enabled: Bool = false
-    var onOffsetChanged: ((CGFloat) -> Void)?
-    var onSpringBack: (() -> Void)?
-    var onTriggerReply: (() -> Void)?
-
+    private let trackedViews = NSHashTable<SwipeTrackerNSView>.weakObjects()
     private var monitor: Any?
+    private weak var activeView: SwipeTrackerNSView?
     private var axisLock: AxisLock?
     private var rawAccumulatedX: CGFloat = 0
     private var didCrossThreshold = false
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window != nil && monitor == nil {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                guard let self else { return event }
-                return self.handleScrollEvent(event)
-            }
-        } else if window == nil {
-            removeMonitor()
+    func register(_ view: SwipeTrackerNSView) {
+        if !trackedViews.contains(view) {
+            trackedViews.add(view)
         }
+        installMonitorIfNeeded()
     }
 
-    deinit {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
+    func unregister(_ view: SwipeTrackerNSView) {
+        trackedViews.remove(view)
+        if activeView === view {
+            activeView = nil
+            axisLock = nil
+            rawAccumulatedX = 0
+            didCrossThreshold = false
         }
-    }
-
-    private func removeMonitor() {
-        if let monitor {
+        if trackedViews.allObjects.isEmpty, let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
         }
     }
 
-    private func handleScrollEvent(_ event: NSEvent) -> NSEvent? {
-        guard enabled, let window, event.window === window else {
+    private func installMonitorIfNeeded() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            if Thread.isMainThread {
+                let box = UncheckedEventBox(event: event)
+                let handled = MainActor.assumeIsolated {
+                    SwipeMonitorCenter.shared.handleScrollEvent(box.event) != nil
+                }
+                return handled ? event : nil
+            }
             return event
         }
+    }
+
+    private func handleScrollEvent(_ event: NSEvent) -> NSEvent? {
         guard event.hasPreciseScrollingDeltas, event.momentumPhase == [] else {
             return event
         }
 
         let phase = event.phase
         if phase == .began {
+            activeView = nil
             axisLock = nil
             rawAccumulatedX = 0
             didCrossThreshold = false
@@ -133,15 +145,15 @@ private final class SwipeTrackerNSView: NSView {
         if phase == .ended || phase == .cancelled {
             let wasHorizontal = (axisLock == .horizontal)
             let triggered = didCrossThreshold
+            let target = activeView
+            activeView = nil
             axisLock = nil
             rawAccumulatedX = 0
             didCrossThreshold = false
-            if wasHorizontal {
-                DispatchQueue.main.async {
-                    self.onSpringBack?()
-                    if triggered {
-                        self.onTriggerReply?()
-                    }
+            if wasHorizontal, let target {
+                target.onSpringBack?()
+                if triggered {
+                    target.onTriggerReply?()
                 }
                 return nil
             }
@@ -156,25 +168,40 @@ private final class SwipeTrackerNSView: NSView {
             return event
         }
 
-        let locationInView = convert(event.locationInWindow, from: nil)
+        let dx = normalizedFingerDeltaX(event)
         if axisLock == nil {
-            guard bounds.contains(locationInView) else {
-                return event
-            }
-            let dx = normalizedFingerDeltaX(event)
             let dy = event.scrollingDeltaY
             if abs(dy) > abs(dx) && abs(dy) > 1.2 {
                 axisLock = .vertical
                 return event
             }
-            if dx < -1.5 && abs(dx) > abs(dy) * 1.25 {
+            guard dx < -1.5 && abs(dx) > abs(dy) * 1.25, let eventWindow = event.window else {
+                return event
+            }
+
+            let windowPoint = event.locationInWindow
+            if let hit = trackedViews.allObjects.first(where: { view in
+                guard view.enabled,
+                      let w = view.window,
+                      w === eventWindow,
+                      !view.isHiddenOrHasHiddenAncestor else {
+                    return false
+                }
+                let localPt = view.convert(windowPoint, from: nil)
+                return view.bounds.contains(localPt)
+            }) {
+                activeView = hit
                 axisLock = .horizontal
             } else {
+                axisLock = .vertical
                 return event
             }
         }
 
-        let dx = normalizedFingerDeltaX(event)
+        guard let target = activeView else {
+            return event
+        }
+
         rawAccumulatedX = min(0, rawAccumulatedX + dx)
         let visualOffset = max(-62, rawAccumulatedX * 0.65)
         if visualOffset <= -38 && !didCrossThreshold {
@@ -184,13 +211,27 @@ private final class SwipeTrackerNSView: NSView {
             didCrossThreshold = false
         }
 
-        DispatchQueue.main.async {
-            self.onOffsetChanged?(visualOffset)
-        }
+        target.onOffsetChanged?(visualOffset)
         return nil
     }
 
     private func normalizedFingerDeltaX(_ event: NSEvent) -> CGFloat {
         event.isDirectionInvertedFromDevice ? event.scrollingDeltaX : -event.scrollingDeltaX
+    }
+}
+
+private final class SwipeTrackerNSView: NSView {
+    var enabled: Bool = false
+    var onOffsetChanged: ((CGFloat) -> Void)?
+    var onSpringBack: (() -> Void)?
+    var onTriggerReply: (() -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            SwipeMonitorCenter.shared.register(self)
+        } else {
+            SwipeMonitorCenter.shared.unregister(self)
+        }
     }
 }
