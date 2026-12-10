@@ -6,6 +6,7 @@ build:
 	swift build
 
 test:
+	swift build --product OllamaWatchdog
 	swift test
 
 app:

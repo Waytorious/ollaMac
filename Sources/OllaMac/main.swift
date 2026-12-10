@@ -1,8 +1,10 @@
 import AppKit
-import SwiftUI
+import COllamaProc
 import OllamaKit
+import SwiftUI
 
-private struct Phase1SkeletonView: View {
+private struct Phase2StatusView: View {
+    @ObservedObject var processManager: OllamaProcessManager
     private let diagnostics = OllamaKitDiagnostics.current()
 
     private var architectureLabel: String {
@@ -20,8 +22,43 @@ private struct Phase1SkeletonView: View {
         return "macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
     }
 
+    private var statusColor: Color {
+        switch processManager.state {
+        case .stopped:
+            return .secondary
+        case .starting:
+            return .orange
+        case .running:
+            return .green
+        case .failed:
+            return .red
+        }
+    }
+
+    private var statusTitle: String {
+        switch processManager.state {
+        case .stopped:
+            return "Ollama Stopped"
+        case .starting:
+            return "Starting Ollama…"
+        case .running(let pid, let version, _):
+            return "Ollama Running (v\(version), PID \(pid))"
+        case .failed(let message, _):
+            return "Failed: \(message)"
+        }
+    }
+
+    private var resolvedBinary: String {
+        switch processManager.state {
+        case .running(_, _, let binaryPath):
+            return binaryPath
+        default:
+            return OllamaProcessManager.discoverOllamaBinary() ?? "Not found"
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -45,33 +82,58 @@ private struct Phase1SkeletonView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("OllaMac")
                         .font(.system(size: 24, weight: .bold))
-                    Text("Phase 1 Skeleton Ready")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(statusColor)
+                            .frame(width: 9, height: 9)
+                        Text(statusTitle)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 Spacer()
+
+                Button("Restart Ollama") {
+                    Task { @MainActor in
+                        processManager.stop()
+                        await processManager.start()
+                    }
+                }
             }
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
+                DiagnosticRow(label: "Ollama Binary", value: resolvedBinary)
+                DiagnosticRow(label: "Ollama Host", value: processManager.host)
                 DiagnosticRow(label: "Architecture", value: architectureLabel)
                 DiagnosticRow(label: "Operating System", value: macOSVersionLabel)
                 DiagnosticRow(label: "SQLite Engine", value: diagnostics.sqliteVersion)
                 DiagnosticRow(label: "C++ Standard", value: "\(diagnostics.cppStandard)")
-                DiagnosticRow(label: "COllamaProc ABI", value: "v\(diagnostics.procABIVersion)")
-                DiagnosticRow(label: "CoreStream ABI", value: "v\(diagnostics.coreStreamABIVersion)")
+            }
+
+            if case .failed(_, let logs) = processManager.state, !logs.isEmpty {
+                ScrollView {
+                    Text(logs)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(height: 80)
+                .padding(8)
+                .background(Color(NSColor.textBackgroundColor))
+                .cornerRadius(8)
             }
 
             Spacer()
 
-            Text("Native macOS 12–15 Universal Build Pipeline Verified")
+            Text("Phase 2 Lifecycle Active — Quitting stops all Ollama processes")
                 .font(.footnote)
                 .foregroundColor(.secondary)
         }
         .padding(24)
-        .frame(width: 640, height: 420)
+        .frame(width: 680, height: 440)
         .background(Color(NSColor.windowBackgroundColor))
     }
 }
@@ -87,26 +149,39 @@ private struct DiagnosticRow: View {
             Spacer()
             Text(value)
                 .font(.system(.body, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
                 .textSelection(.enabled)
         }
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let processManager = OllamaProcessManager()
     private var window: NSWindow?
+    private var signalSources: [DispatchSourceSignal] = []
+    private var didStop = false
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        installSignalHandlers()
+        Task { @MainActor in
+            await processManager.start()
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 440),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         window.title = "OllaMac"
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: Phase1SkeletonView())
+        window.contentView = NSHostingView(rootView: Phase2StatusView(processManager: processManager))
         window.center()
         window.makeKeyAndOrderFront(nil)
 
@@ -116,6 +191,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopOllamaOnce()
+    }
+
+    private func stopOllamaOnce() {
+        guard !didStop else { return }
+        didStop = true
+        processManager.stop()
+    }
+
+    private func installSignalHandlers() {
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                self?.stopOllamaOnce()
+                NSApp.terminate(nil)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
     }
 
     private func setupMainMenu() {
@@ -136,8 +234,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.setActivationPolicy(.regular)
-app.delegate = delegate
-app.run()
+atexit {
+    _ = ollamac_proc_terminate_all_ollama(2000, 0)
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.setActivationPolicy(.regular)
+    app.delegate = delegate
+    app.run()
+}

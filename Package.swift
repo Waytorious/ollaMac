@@ -19,6 +19,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "OllamaWatchdog",
+            dependencies: ["COllamaProc"],
             path: "Sources/OllamaWatchdog"
         ),
         .target(
