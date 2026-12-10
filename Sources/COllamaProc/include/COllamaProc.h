@@ -36,6 +36,7 @@ typedef struct {
     const char *watchdog_path;     /* NULL/empty => skip watchdog */
     const char *host;              /* NULL/empty => "127.0.0.1:11434" */
     const char *const *args;       /* NULL => default ["serve"] (NULL-terminated argv after argv[0]) */
+    const char *const *extra_env;  /* NULL or NULL-terminated array of "KEY=VALUE" strings */
     int terminate_existing_first;  /* 1 => terminate any pre-existing Ollama before launch */
     int kill_grace_ms;             /* <= 0 => default 2000ms */
 } ollamac_start_options_t;

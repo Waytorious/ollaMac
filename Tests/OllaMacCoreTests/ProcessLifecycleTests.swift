@@ -32,6 +32,7 @@ struct ProcessLifecycleTests {
                             watchdog_path: nil,
                             host: nil,
                             args: argsBuf.baseAddress,
+                            extra_env: nil,
                             terminate_existing_first: 0,
                             kill_grace_ms: 500
                         )
@@ -109,6 +110,7 @@ struct ProcessLifecycleTests {
                             watchdog_path: nil,
                             host: nil,
                             args: argsBuf.baseAddress,
+                            extra_env: nil,
                             terminate_existing_first: 0,
                             kill_grace_ms: 500
                         )

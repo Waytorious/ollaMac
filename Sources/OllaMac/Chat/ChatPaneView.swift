@@ -1,0 +1,371 @@
+import AppKit
+import OllamaKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ChatPaneView: View {
+    @ObservedObject var processManager: OllamaProcessManager
+    @ObservedObject var chatController: ChatController
+    @ObservedObject var settingsStore: OllamaSettingsStore
+    let onOpenModels: () -> Void
+    let onOpenSettings: () -> Void
+    let onRestartOllama: () -> Void
+
+    @State private var draftText: String = ""
+    @State private var stagedAttachments: [PreparedAttachment] = []
+    @State private var attachmentNotice: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ChatHeaderView(
+                processManager: processManager,
+                chatController: chatController,
+                onOpenModels: onOpenModels,
+                onOpenSettings: onOpenSettings
+            )
+
+            if let err = chatController.lastError ?? attachmentNotice {
+                ErrorBannerView(message: err) {
+                    chatController.lastError = nil
+                    attachmentNotice = nil
+                }
+            }
+
+            transcriptOrEmptyState
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            ComposerView(
+                chatController: chatController,
+                draftText: $draftText,
+                stagedAttachments: $stagedAttachments,
+                onAttachFiles: handleIncomingURLs,
+                onPasteImageData: handlePastedImageData,
+                onSend: sendDraft,
+                onStop: { chatController.stopGenerating() }
+            )
+        }
+        .background(Color(NSColor.windowBackgroundColor))
+        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+            handleDrop(providers: providers)
+        }
+    }
+
+    @ViewBuilder
+    private var transcriptOrEmptyState: some View {
+        switch processManager.state {
+        case .failed(let message, let logs):
+            VStack(spacing: 14) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 34))
+                    .foregroundColor(Color(NSColor.systemOrange))
+                Text("Ollama Could Not Start")
+                    .font(.system(size: 16, weight: .semibold))
+                Text(message)
+                    .font(.system(size: 13))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+                if !logs.isEmpty {
+                    ScrollView {
+                        Text(logs)
+                            .font(.system(size: 11, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .selectableTextIfAvailable()
+                    }
+                    .frame(maxWidth: 480, maxHeight: 120)
+                    .padding(8)
+                    .background(Color(NSColor.textBackgroundColor))
+                    .cornerRadius(8)
+                }
+                HStack(spacing: 10) {
+                    Button("Retry Launch", action: onRestartOllama)
+                    Button("Open Settings…", action: onOpenSettings)
+                }
+            }
+            .padding(24)
+
+        case .running where chatController.models.isEmpty && chatController.messages.isEmpty:
+            ZeroModelsWelcomeView(chatController: chatController, onOpenModels: onOpenModels)
+
+        default:
+            if chatController.messages.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.system(size: 36))
+                        .foregroundColor(Color(NSColor.tertiaryLabelColor))
+                    Text(chatController.selectedModel?.displayName ?? "OllaMac")
+                        .font(.system(size: 17, weight: .semibold))
+                    Text("Type a message below or attach a file to start a conversation.")
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
+                }
+                .padding(24)
+            } else {
+                transcriptScrollView
+            }
+        }
+    }
+
+    private var transcriptScrollView: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(chatController.messages.enumerated()), id: \.element.id) { index, msg in
+                        if shouldShowTimestampDivider(at: index) {
+                            Text(Self.messageTimestampString(msg.createdAt))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 8)
+                        }
+
+                        let isLastInGroup = isLastMessageInConsecutiveGroup(at: index)
+                        let isStreamingMsg = (msg.id == chatController.streamingMessageId)
+
+                        MessageBubbleView(
+                            message: msg,
+                            attachments: chatController.attachmentsByMessageId[msg.id] ?? [],
+                            showTail: isLastInGroup,
+                            isStreaming: isStreamingMsg,
+                            isWaitingForFirstToken: isStreamingMsg && chatController.isWaitingForFirstToken,
+                            streamingBlocks: isStreamingMsg ? chatController.streamingBlocks : [],
+                            onDelete: {
+                                chatController.deleteMessage(id: msg.id)
+                            }
+                        )
+                        .id(msg.id)
+                    }
+
+                    Color.clear
+                        .frame(height: 8)
+                        .id("transcript-bottom")
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 12)
+                .padding(.bottom, 6)
+            }
+            .onChange(of: chatController.messages.count) { _ in
+                scrollToBottom(proxy: proxy, animated: true)
+            }
+            .onChange(of: chatController.streamingBlocks.count) { _ in
+                scrollToBottom(proxy: proxy, animated: false)
+            }
+            .onChange(of: chatController.streamingBlocks.last?.version) { _ in
+                scrollToBottom(proxy: proxy, animated: false)
+            }
+            .onChange(of: chatController.selectedConversationId) { _ in
+                scrollToBottom(proxy: proxy, animated: false)
+            }
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        if animated {
+            withAnimation(.easeOut(duration: 0.2)) {
+                proxy.scrollTo("transcript-bottom", anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo("transcript-bottom", anchor: .bottom)
+        }
+    }
+
+    private func shouldShowTimestampDivider(at index: Int) -> Bool {
+        if index == 0 { return true }
+        let prev = chatController.messages[index - 1].createdAt
+        let curr = chatController.messages[index].createdAt
+        return (curr - prev) > 15 * 60 * 1000
+    }
+
+    private func isLastMessageInConsecutiveGroup(at index: Int) -> Bool {
+        let msgs = chatController.messages
+        if index + 1 >= msgs.count {
+            return true
+        }
+        return msgs[index + 1].role != msgs[index].role
+    }
+
+    private func sendDraft() {
+        let text = draftText
+        let attachments = stagedAttachments
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {
+            return
+        }
+        draftText = ""
+        stagedAttachments = []
+        Task { @MainActor in
+            await chatController.sendMessage(text: text, attachments: attachments)
+        }
+    }
+
+    private func handleIncomingURLs(_ urls: [URL]) {
+        Task { @MainActor in
+            for url in urls {
+                guard let kind = AttachmentProcessor.classify(url: url) else {
+                    attachmentNotice = "Unsupported file type: \(url.lastPathComponent)."
+                    continue
+                }
+                if let model = chatController.selectedModel,
+                   case .unsupported(let reason) = model.supportStatus(for: kind) {
+                    attachmentNotice = reason
+                    continue
+                }
+                do {
+                    let prepared = try await chatController.attachmentProcessor.process(url: url)
+                    stagedAttachments.append(prepared)
+                } catch {
+                    attachmentNotice = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func handlePastedImageData(_ data: Data) {
+        Task { @MainActor in
+            if let model = chatController.selectedModel,
+               case .unsupported(let reason) = model.supportStatus(for: .image) {
+                attachmentNotice = reason
+                return
+            }
+            do {
+                let prepared = try await chatController.attachmentProcessor.processImageData(data)
+                stagedAttachments.append(prepared)
+            } catch {
+                attachmentNotice = error.localizedDescription
+            }
+        }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            accepted = true
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                guard let data = item as? Data,
+                      let url = URL(dataRepresentation: data, relativeTo: nil) else {
+                    return
+                }
+                DispatchQueue.main.async {
+                    handleIncomingURLs([url])
+                }
+            }
+        }
+        return accepted
+    }
+
+    private static func messageTimestampString(_ epochMs: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0)
+        return DateFormatter.transcriptFormatter.string(from: date)
+    }
+}
+
+private struct ZeroModelsWelcomeView: View {
+    @ObservedObject var chatController: ChatController
+    let onOpenModels: () -> Void
+
+    private let starterPicks = Array(OllamaModelCatalog.recommended.prefix(3))
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "square.and.arrow.down")
+                .font(.system(size: 34))
+                .foregroundColor(Color.accentColor)
+
+            Text("Welcome to OllaMac")
+                .font(.system(size: 18, weight: .bold))
+
+            Text("No local models are installed yet. Pick a starter model to download and start chatting.")
+                .font(.system(size: 13))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+
+            if let pull = chatController.pullState {
+                VStack(spacing: 6) {
+                    ProgressView(value: pull.totalBytes > 0 ? pull.fractionCompleted : nil)
+                        .frame(width: 280)
+                    HStack {
+                        Text("\(pull.modelName): \(pull.status)")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                        Button("Cancel") {
+                            chatController.cancelPull()
+                        }
+                        .font(.system(size: 11.5))
+                    }
+                }
+                .padding(.top, 4)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(starterPicks) { option in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(option.title)
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text(option.approximateSize)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                                Text(option.summary)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button("Download") {
+                                Task { @MainActor in
+                                    await chatController.pullModel(tag: option.tag)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(NSColor.controlBackgroundColor))
+                        )
+                    }
+                }
+                .frame(maxWidth: 460)
+            }
+
+            Button("Browse All Models…", action: onOpenModels)
+                .font(.system(size: 12))
+        }
+        .padding(24)
+    }
+}
+
+private struct ErrorBannerView: View {
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .foregroundColor(Color(NSColor.systemRed))
+            Text(message)
+                .font(.system(size: 12))
+                .foregroundColor(Color(NSColor.labelColor))
+                .lineLimit(2)
+            Spacer()
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(PlainButtonStyle())
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color(NSColor.systemRed).opacity(0.12))
+    }
+}
+
+private extension DateFormatter {
+    static let transcriptFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.doesRelativeDateFormatting = true
+        df.dateStyle = .medium
+        df.timeStyle = .short
+        return df
+    }()
+}

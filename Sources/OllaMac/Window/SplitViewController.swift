@@ -1,0 +1,65 @@
+import AppKit
+import OllamaKit
+import SwiftUI
+
+@MainActor
+final class SplitViewController: NSSplitViewController {
+    private let sidebarItem: NSSplitViewItem
+    private let chatItem: NSSplitViewItem
+
+    init(
+        processManager: OllamaProcessManager,
+        chatController: ChatController,
+        settingsStore: OllamaSettingsStore,
+        onOpenModels: @escaping () -> Void,
+        onOpenSettings: @escaping () -> Void,
+        onRestartOllama: @escaping () -> Void,
+        onFocusSearch: @escaping () -> Void
+    ) {
+        let sidebarRoot = SidebarView(
+            processManager: processManager,
+            chatController: chatController,
+            onOpenModels: onOpenModels
+        )
+        let sidebarHost = NSHostingController(rootView: sidebarRoot)
+        self.sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarHost)
+        self.sidebarItem.minimumThickness = 230
+        self.sidebarItem.maximumThickness = 360
+        self.sidebarItem.canCollapse = true
+        self.sidebarItem.titlebarSeparatorStyle = .none
+
+        let chatRoot = ChatPaneView(
+            processManager: processManager,
+            chatController: chatController,
+            settingsStore: settingsStore,
+            onOpenModels: onOpenModels,
+            onOpenSettings: onOpenSettings,
+            onRestartOllama: onRestartOllama
+        )
+        let chatHost = NSHostingController(rootView: chatRoot)
+        self.chatItem = NSSplitViewItem(viewController: chatHost)
+        self.chatItem.minimumThickness = 480
+        self.chatItem.titlebarSeparatorStyle = .none
+
+        super.init(nibName: nil, bundle: nil)
+
+        let _ = onFocusSearch
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        splitView.isVertical = true
+        splitView.dividerStyle = .thin
+        addSplitViewItem(sidebarItem)
+        addSplitViewItem(chatItem)
+    }
+
+    override func toggleSidebar(_ sender: Any?) {
+        super.toggleSidebar(sender)
+    }
+}

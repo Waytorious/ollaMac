@@ -250,6 +250,18 @@ public final class OllamaClient: @unchecked Sendable {
         _ = try await sendUnary(path: "/api/delete", method: "DELETE", body: body)
     }
 
+    /// Immediately unloads a loaded model from memory/VRAM (`keep_alive: 0`).
+    public func unloadModel(name: String) async throws {
+        let payload: [String: Any] = [
+            "model": name,
+            "messages": [],
+            "keep_alive": 0,
+            "stream": false
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        _ = try await sendUnary(path: "/api/chat", method: "POST", body: body)
+    }
+
     public func probeCapabilities(
         for model: OllamaModelInfo,
         store: ChatStore?
@@ -301,7 +313,9 @@ public final class OllamaClient: @unchecked Sendable {
     public func streamChat(
         model: String,
         messages: [OllamaChatMessage],
-        think: Bool? = nil
+        think: Bool? = nil,
+        options: [String: Any] = [:],
+        keepAlive: String? = nil
     ) -> AsyncThrowingStream<OllamaStreamEvent, Error> {
         var payloadDict: [String: Any] = [
             "model": model,
@@ -319,6 +333,15 @@ public final class OllamaClient: @unchecked Sendable {
         ]
         if let think {
             payloadDict["think"] = think
+        }
+        if !options.isEmpty {
+            payloadDict["options"] = options
+        }
+        if let keepAlive {
+            let trimmed = keepAlive.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                payloadDict["keep_alive"] = trimmed
+            }
         }
 
         guard let body = try? JSONSerialization.data(withJSONObject: payloadDict) else {

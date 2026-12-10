@@ -397,7 +397,11 @@ static void refresh_child_status_locked(ollamac_supervisor_t *sup) {
     }
 }
 
-static char **build_env_with_host(const char *host) {
+static int env_key_matches(const char *entry, const char *key_eq, size_t key_len_with_eq) {
+    return strncmp(entry, key_eq, key_len_with_eq) == 0;
+}
+
+static char **build_child_env(const char *host, const char *const *extra_env) {
     size_t count = 0;
     if (environ) {
         while (environ[count] != NULL) {
@@ -405,7 +409,14 @@ static char **build_env_with_host(const char *host) {
         }
     }
 
-    char **envp = (char **)calloc(count + 2, sizeof(char *));
+    size_t extra_count = 0;
+    if (extra_env) {
+        while (extra_env[extra_count] != NULL) {
+            extra_count++;
+        }
+    }
+
+    char **envp = (char **)calloc(count + extra_count + 2, sizeof(char *));
     if (!envp) {
         return NULL;
     }
@@ -413,6 +424,19 @@ static char **build_env_with_host(const char *host) {
     size_t out_idx = 0;
     for (size_t i = 0; i < count; i++) {
         if (strncmp(environ[i], "OLLAMA_HOST=", 12) == 0) {
+            continue;
+        }
+        int overridden = 0;
+        for (size_t k = 0; k < extra_count; k++) {
+            const char *eq = strchr(extra_env[k], '=');
+            if (!eq) continue;
+            size_t prefix_len = (size_t)(eq - extra_env[k]) + 1;
+            if (env_key_matches(environ[i], extra_env[k], prefix_len)) {
+                overridden = 1;
+                break;
+            }
+        }
+        if (overridden) {
             continue;
         }
         envp[out_idx] = strdup(environ[i]);
@@ -438,6 +462,22 @@ static char **build_env_with_host(const char *host) {
     }
     snprintf(host_entry, host_len, "OLLAMA_HOST=%s", effective_host);
     envp[out_idx++] = host_entry;
+
+    for (size_t k = 0; k < extra_count; k++) {
+        if (strchr(extra_env[k], '=') == NULL) {
+            continue;
+        }
+        envp[out_idx] = strdup(extra_env[k]);
+        if (!envp[out_idx]) {
+            for (size_t j = 0; j < out_idx; j++) {
+                free(envp[j]);
+            }
+            free(envp);
+            return NULL;
+        }
+        out_idx++;
+    }
+
     envp[out_idx] = NULL;
     return envp;
 }
@@ -584,7 +624,7 @@ int ollamac_supervisor_start(
     }
     argv[arg_count + 1] = NULL;
 
-    char **envp = build_env_with_host(opts->host);
+    char **envp = build_child_env(opts->host, opts->extra_env);
     if (!envp) {
         free(argv);
         close(pipefd[0]);

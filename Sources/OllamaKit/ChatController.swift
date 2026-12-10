@@ -33,22 +33,28 @@ public final class ChatController: ObservableObject {
     @Published public var lastError: String?
 
     public let store: ChatStore
-    public let client: OllamaClient
+    public private(set) var client: OllamaClient
     public let attachmentProcessor: AttachmentProcessor
+    public let settingsStore: OllamaSettingsStore
 
     private var generationTask: Task<Void, Never>?
     private var pullTask: Task<Void, Never>?
-    private let defaultModelDefaultsKey = "OllaMac.defaultModelName"
 
     public init(
         store: ChatStore,
         client: OllamaClient = OllamaClient(),
-        attachmentProcessor: AttachmentProcessor = AttachmentProcessor()
+        attachmentProcessor: AttachmentProcessor = AttachmentProcessor(),
+        settingsStore: OllamaSettingsStore? = nil
     ) {
         self.store = store
         self.client = client
         self.attachmentProcessor = attachmentProcessor
+        self.settingsStore = settingsStore ?? OllamaSettingsStore()
         reloadConversationsFromStore()
+    }
+
+    public func updateClientHost(_ host: String) {
+        self.client = OllamaClient(host: host)
     }
 
     public var selectedModel: OllamaModelInfo? {
@@ -93,7 +99,7 @@ public final class ChatController: ObservableObject {
 
     public func selectModel(_ modelName: String) {
         selectedModelName = modelName
-        UserDefaults.standard.set(modelName, forKey: defaultModelDefaultsKey)
+        settingsStore.defaultModelName = modelName
         if let convId = selectedConversationId {
             try? store.updateConversation(id: convId, modelName: modelName, updatedAt: 0)
             reloadConversationsFromStore()
@@ -155,6 +161,15 @@ public final class ChatController: ObservableObject {
             try await client.deleteModel(name: name)
             try? store.deleteModelCapability(for: name)
             await refreshModels()
+        } catch {
+            self.lastError = error.localizedDescription
+        }
+    }
+
+    public func unloadModel(name: String) async {
+        do {
+            try await client.unloadModel(name: name)
+            await refreshRunningModels()
         } catch {
             self.lastError = error.localizedDescription
         }
@@ -253,6 +268,17 @@ public final class ChatController: ObservableObject {
         }
     }
 
+    public func deleteMessage(id: String) {
+        guard let convId = selectedConversationId else { return }
+        do {
+            try store.deleteMessage(id: id)
+            loadMessagesAndAttachments(for: convId)
+            conversations = try store.listConversations()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
     public func searchConversations(query: String) -> [SearchHitRecord] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -334,11 +360,17 @@ public final class ChatController: ObservableObject {
             return
         }
 
-        let historyPayload = await buildChatHistory(
+        var historyPayload = await buildChatHistory(
             for: messages.dropLast(),
             currentMessageId: userMessage.id,
             currentAttachments: attachments
         )
+
+        let genSettings = settingsStore.generation
+        let trimmedSystem = genSettings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSystem.isEmpty {
+            historyPayload.insert(OllamaChatMessage(role: "system", content: trimmedSystem), at: 0)
+        }
 
         isGenerating = true
         isWaitingForFirstToken = true
@@ -347,7 +379,17 @@ public final class ChatController: ObservableObject {
         streamingThinking = ""
         lastError = nil
 
-        let thinkParam: Bool? = activeCapabilities.supportsThinking ? true : nil
+        let thinkParam: Bool?
+        switch genSettings.thinking {
+        case .auto:
+            thinkParam = activeCapabilities.supportsThinking ? true : nil
+        case .on:
+            thinkParam = true
+        case .off:
+            thinkParam = false
+        }
+        let chatOptions = genSettings.ollamaOptionsDictionary()
+        let keepAliveParam = genSettings.keepAlive.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -361,7 +403,9 @@ public final class ChatController: ObservableObject {
                 for try await event in client.streamChat(
                     model: activeModel,
                     messages: historyPayload,
-                    think: thinkParam
+                    think: thinkParam,
+                    options: chatOptions,
+                    keepAlive: keepAliveParam.isEmpty ? nil : keepAliveParam
                 ) {
                     if Task.isCancelled { break }
                     if case .chatDelta(let contentDelta, let thinkingDelta, let done, _, _, _) = event {
@@ -451,7 +495,7 @@ public final class ChatController: ObservableObject {
         if !selectedModelName.isEmpty && chatModels.contains(where: { $0.name == selectedModelName }) {
             return
         }
-        let saved = UserDefaults.standard.string(forKey: defaultModelDefaultsKey) ?? ""
+        let saved = settingsStore.defaultModelName
         if !saved.isEmpty && chatModels.contains(where: { $0.name == saved }) {
             selectedModelName = saved
             return
@@ -460,7 +504,7 @@ public final class ChatController: ObservableObject {
     }
 
     private func defaultModelForNewConversation() -> String {
-        let saved = UserDefaults.standard.string(forKey: defaultModelDefaultsKey) ?? ""
+        let saved = settingsStore.defaultModelName
         if !saved.isEmpty && chatModels.contains(where: { $0.name == saved }) {
             return saved
         }

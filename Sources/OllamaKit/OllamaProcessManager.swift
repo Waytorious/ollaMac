@@ -13,7 +13,7 @@ public final class OllamaProcessManager: ObservableObject {
 
     @Published public private(set) var state: ServiceState = .stopped
 
-    public let host: String
+    public private(set) var host: String
 
     private var supervisor: OpaquePointer?
     private var startupTask: Task<Void, Never>?
@@ -37,7 +37,11 @@ public final class OllamaProcessManager: ObservableObject {
 
     /// Starts Ollama immediately (stopping any pre-existing Ollama instances first)
     /// and waits until `/api/version` responds cleanly.
-    public func start(binaryOverride: String? = nil, watchdogPathOverride: String? = nil) async {
+    public func start(
+        binaryOverride: String? = nil,
+        watchdogPathOverride: String? = nil,
+        extraEnvironment: [String] = []
+    ) async {
         startupTask?.cancel()
         startupTask = nil
 
@@ -56,15 +60,18 @@ public final class OllamaProcessManager: ObservableObject {
             let rc: Int32 = withOptionalCString(binaryOverride) { binPtr in
                 withOptionalCString(watchdogPath) { wdPtr in
                     hostValue.withCString { hostPtr in
-                        var opts = ollamac_start_options_t(
-                            binary_path: binPtr,
-                            watchdog_path: wdPtr,
-                            host: hostPtr,
-                            args: nil,
-                            terminate_existing_first: 1,
-                            kill_grace_ms: 2000
-                        )
-                        return ollamac_supervisor_start(sup, &opts, &errBuf, errBuf.count)
+                        withCStringArray(extraEnvironment) { envPtr in
+                            var opts = ollamac_start_options_t(
+                                binary_path: binPtr,
+                                watchdog_path: wdPtr,
+                                host: hostPtr,
+                                args: nil,
+                                extra_env: envPtr,
+                                terminate_existing_first: 1,
+                                kill_grace_ms: 2000
+                            )
+                            return ollamac_supervisor_start(sup, &opts, &errBuf, errBuf.count)
+                        }
                     }
                 }
             }
@@ -96,6 +103,16 @@ public final class OllamaProcessManager: ObservableObject {
         }
         startupTask = task
         await task.value
+    }
+
+    public func start(serverSettings: OllamaServerSettings, watchdogPathOverride: String? = nil) async {
+        self.host = serverSettings.effectiveHost
+        let override = serverSettings.binaryPathOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        await start(
+            binaryOverride: override.isEmpty ? nil : override,
+            watchdogPathOverride: watchdogPathOverride,
+            extraEnvironment: serverSettings.environmentOverrides()
+        )
     }
 
     /// Stops the supervised Ollama process group and sweeps any remaining Ollama processes.
@@ -294,4 +311,25 @@ private func withOptionalCString<R>(_ string: String?, _ body: (UnsafePointer<CC
         return string.withCString(body)
     }
     return body(nil)
+}
+
+private func withCStringArray<R>(
+    _ strings: [String],
+    _ body: (UnsafePointer<UnsafePointer<CChar>?>?) -> R
+) -> R {
+    if strings.isEmpty {
+        return body(nil)
+    }
+    var ptrs: [UnsafeMutablePointer<CChar>?] = strings.map { strdup($0) }
+    ptrs.append(nil)
+    defer {
+        for ptr in ptrs where ptr != nil {
+            free(ptr)
+        }
+    }
+    return ptrs.withUnsafeBufferPointer { buf in
+        buf.baseAddress?.withMemoryRebound(to: UnsafePointer<CChar>?.self, capacity: ptrs.count) { typed in
+            body(typed)
+        } ?? body(nil)
+    }
 }
