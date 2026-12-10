@@ -35,7 +35,7 @@ public final class OllamaProcessManager: ObservableObject {
         }
     }
 
-    /// Starts Ollama immediately (stopping any pre-existing Ollama instances per Variant A)
+    /// Starts Ollama immediately (stopping any pre-existing Ollama instances first)
     /// and waits until `/api/version` responds cleanly.
     public func start(binaryOverride: String? = nil, watchdogPathOverride: String? = nil) async {
         startupTask?.cancel()

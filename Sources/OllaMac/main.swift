@@ -3,24 +3,8 @@ import COllamaProc
 import OllamaKit
 import SwiftUI
 
-private struct Phase2StatusView: View {
+private struct StatusView: View {
     @ObservedObject var processManager: OllamaProcessManager
-    private let diagnostics = OllamaKitDiagnostics.current()
-
-    private var architectureLabel: String {
-        #if arch(arm64)
-        return "arm64 (Apple Silicon)"
-        #elseif arch(x86_64)
-        return "x86_64 (Intel)"
-        #else
-        return "unknown"
-        #endif
-    }
-
-    private var macOSVersionLabel: String {
-        let version = ProcessInfo.processInfo.operatingSystemVersion
-        return "macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
-    }
 
     private var statusColor: Color {
         switch processManager.state {
@@ -105,12 +89,8 @@ private struct Phase2StatusView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 9) {
-                DiagnosticRow(label: "Ollama Binary", value: resolvedBinary)
-                DiagnosticRow(label: "Ollama Host", value: processManager.host)
-                DiagnosticRow(label: "Architecture", value: architectureLabel)
-                DiagnosticRow(label: "Operating System", value: macOSVersionLabel)
-                DiagnosticRow(label: "SQLite Engine", value: diagnostics.sqliteVersion)
-                DiagnosticRow(label: "C++ Standard", value: "\(diagnostics.cppStandard)")
+                StatusRow(label: "Ollama Binary", value: resolvedBinary)
+                StatusRow(label: "Ollama Host", value: processManager.host)
             }
 
             if case .failed(_, let logs) = processManager.state, !logs.isEmpty {
@@ -128,17 +108,17 @@ private struct Phase2StatusView: View {
 
             Spacer()
 
-            Text("macOS 11–27 Lifecycle Active — Quitting stops all Ollama processes")
+            Text("Ollama stops automatically when you quit OllaMac.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
         }
         .padding(24)
-        .frame(width: 680, height: 440)
+        .frame(width: 600, height: 320)
         .background(Color(NSColor.windowBackgroundColor))
     }
 }
 
-private struct DiagnosticRow: View {
+private struct StatusRow: View {
     let label: String
     let value: String
 
@@ -185,14 +165,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMainMenu()
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 680, height: 440),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 320),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         window.title = "OllaMac"
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: Phase2StatusView(processManager: processManager))
+        window.contentView = NSHostingView(rootView: StatusView(processManager: processManager))
         window.center()
         window.makeKeyAndOrderFront(nil)
 
