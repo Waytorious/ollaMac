@@ -60,10 +60,6 @@ struct MessageBubbleView: View {
         HStack(alignment: .bottom, spacing: 6) {
             if isOutgoing {
                 Spacer(minLength: 70)
-
-                if canInteract {
-                    userActionControls
-                }
             }
 
             VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 6) {
@@ -241,14 +237,6 @@ struct MessageBubbleView: View {
             }
         }
         .opacity(isHoveringRow || didCopy ? 1.0 : 0.72)
-        .padding(.bottom, 2)
-    }
-
-    private var userActionControls: some View {
-        HStack(spacing: 4) {
-            copyIconButton
-        }
-        .opacity(isHoveringRow || didCopy ? 1.0 : 0.65)
         .padding(.bottom, 2)
     }
 
