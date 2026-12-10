@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char *kWatchdogVersion = "0.1.0";
+static const char *kWatchdogVersion = "0.1";
 
 int main(int argc, const char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "--version") == 0) {

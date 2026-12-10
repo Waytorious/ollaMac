@@ -70,7 +70,7 @@ func speechBubblePath(in rect: CGRect) -> CGPath {
     let oval = CGMutablePath()
     oval.addEllipse(in: bodyRect)
 
-    // Classic Apple Messages bottom-left tail merged cleanly with the oval body.
+    // Classic bottom-left speech bubble tail merged cleanly with the oval body.
     let tail = CGMutablePath()
     let startX = minX + width * 0.25
     let startY = bodyRect.minY + bodyRect.height * 0.16
@@ -179,7 +179,7 @@ func renderIconPNG(pixels: Int, to url: URL) throws {
         )
     }
 
-    // Crisp white Apple Messages speech bubble
+    // Crisp white speech bubble
     let bubbleW = tileRect.width * 0.64
     let bubbleH = tileRect.height * 0.56
     let bubbleRect = CGRect(
@@ -201,7 +201,7 @@ func renderIconPNG(pixels: Int, to url: URL) throws {
     ctx.fillPath()
     ctx.restoreGState()
 
-    // Three clean AI-typing / Messages dots inside the bubble
+    // Three clean typing dots inside the bubble
     let dotRadius = bubbleW * 0.068
     let dotCenterY = bubbleRect.minY + bubbleRect.height * 0.54
     let dotOffsets: [CGFloat] = [-bubbleW * 0.19, 0.0, bubbleW * 0.19]

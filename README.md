@@ -1,10 +1,10 @@
 # OllaMac
 
-A native macOS (Monterey 12 – Sequoia 15) GUI wrapper for [Ollama](https://ollama.com), designed around the simplicity and feel of Apple Messages.
+A native macOS (Monterey 12 – Sequoia 15) GUI wrapper for [Ollama](https://ollama.com), focused on speed and everyday simplicity.
 
 ## Goals & Principles
 
-- **Apple Messages Simplicity:** Start chatting with local models immediately—no cockpit of overwhelming sliders or JSON configuration.
+- **Effortless Chat Experience:** Start chatting with local models immediately—no cockpit of overwhelming sliders or JSON configuration.
 - **Native macOS Stack:** Built with Swift, SwiftUI, AppKit, C11, and C++20 for fast startup, low memory overhead, and smooth streaming.
 - **Universal Binary:** Native `arm64` (Apple Silicon) and `x86_64` (Intel) support targeting macOS `12.0+`.
 - **Light & Dark Themes:** Strict adherence to Apple Human Interface Guidelines across macOS 12–15.
@@ -26,3 +26,7 @@ make universal  # Build arm64 + x86_64 Universal .app bundle and verify macOS 12
 make dmg        # Build Universal .app and package dist/OllaMac.dmg
 make clean      # Remove build and dist outputs
 ```
+
+## Versioning
+
+OllaMac uses an `X.X` version format: the first number tracks major feature releases, and the second number tracks minor updates and bug fixes.
