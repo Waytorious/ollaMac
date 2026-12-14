@@ -43,15 +43,18 @@ struct ComposerTextView: NSViewRepresentable {
         textView.textColor = NSColor.labelColor
         textView.insertionPointColor = NSColor.controlAccentColor
         textView.textContainerInset = NSSize(width: 2, height: 5)
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.heightTracksTextView = false
         textView.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
         textView.placeholderString = placeholder
-        textView.onLayoutWidthChanged = { [weak coordinator = context.coordinator, weak textView] in
-            guard let textView else { return }
-            coordinator?.recalculateHeight(textView: textView)
+        textView.onLayoutWidthChanged = { [weak coordinator = context.coordinator, weak textView, weak scrollView] in
+            guard let textView, let scrollView else { return }
+            coordinator?.recalculateHeight(textView: textView, scrollView: scrollView)
         }
 
         scrollView.documentView = textView
@@ -71,10 +74,22 @@ struct ComposerTextView: NSViewRepresentable {
         textView.placeholderString = placeholder
         textView.isEditable = !isDisabled
 
+        let targetWidth = max(40, nsView.contentSize.width)
+        if abs(textView.frame.width - targetWidth) > 0.5 {
+            textView.setFrameSize(NSSize(width: targetWidth, height: max(28, textView.frame.height)))
+        }
+
         if textView.string != text {
             textView.string = text
             textView.needsDisplay = true
-            context.coordinator.recalculateHeight(textView: textView)
+            context.coordinator.recalculateHeight(textView: textView, scrollView: nsView)
+            if text.isEmpty {
+                let minH = max(28, nsView.contentSize.height)
+                textView.setFrameSize(NSSize(width: targetWidth, height: minH))
+                nsView.contentView.scroll(to: .zero)
+            }
+        } else {
+            context.coordinator.recalculateHeight(textView: textView, scrollView: nsView)
         }
     }
 
@@ -124,7 +139,7 @@ struct ComposerTextView: NSViewRepresentable {
             guard let textView = notification.object as? OllaComposerNSTextView else { return }
             text = textView.string
             textView.needsDisplay = true
-            recalculateHeight(textView: textView)
+            recalculateHeight(textView: textView, scrollView: textView.enclosingScrollView)
         }
 
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -144,33 +159,53 @@ struct ComposerTextView: NSViewRepresentable {
             return false
         }
 
-        func recalculateHeight(textView: NSTextView) {
+        func recalculateHeight(textView: NSTextView, scrollView: NSScrollView? = nil) {
             let minSingleLineHeight: CGFloat = 28
-            if textView.string.isEmpty {
+            let currentScrollView = scrollView ?? textView.enclosingScrollView
+            let availableWidth = currentScrollView?.contentSize.width ?? textView.bounds.width
+
+            let currentString = textView.string
+            if currentString.isEmpty {
                 if abs(minSingleLineHeight - dynamicHeight) > 0.5 {
                     DispatchQueue.main.async {
                         self.dynamicHeight = minSingleLineHeight
                     }
                 }
+                if availableWidth > 40 {
+                    textView.setFrameSize(NSSize(width: availableWidth, height: minSingleLineHeight))
+                }
                 return
             }
 
-            guard let layoutManager = textView.layoutManager,
-                  let textContainer = textView.textContainer,
-                  textView.bounds.width > 40 else {
-                return
-            }
+            guard availableWidth > 40 else { return }
 
-            let containerWidth = max(40, textView.bounds.width - textView.textContainerInset.width * 2.0)
-            if abs(textContainer.containerSize.width - containerWidth) > 1.0 {
-                textContainer.containerSize = NSSize(width: containerWidth, height: CGFloat.greatestFiniteMagnitude)
-            }
-
-            layoutManager.ensureLayout(for: textContainer)
-            let usedRect = layoutManager.usedRect(for: textContainer)
+            let font = textView.font ?? NSFont.systemFont(ofSize: 13.5)
             let inset = textView.textContainerInset
-            let measured = ceil(usedRect.height + inset.height * 2.0)
+            let linePadding = textView.textContainer?.lineFragmentPadding ?? 5.0
+            let containerWidth = max(40, availableWidth - inset.width * 2.0)
+
+            // Measure offscreen via an isolated NSTextStorage + NSLayoutManager so shrinking text
+            // NEVER suffers from live NSTextView frame/usedRect caching or stale container heights.
+            let storage = NSTextStorage(string: currentString, attributes: [.font: font])
+            let layoutManager = NSLayoutManager()
+            let container = NSTextContainer(containerSize: NSSize(width: containerWidth, height: CGFloat.greatestFiniteMagnitude))
+            container.lineFragmentPadding = linePadding
+            layoutManager.addTextContainer(container)
+            storage.addLayoutManager(layoutManager)
+            layoutManager.ensureLayout(for: container)
+
+            let usedRect = layoutManager.usedRect(for: container)
+            let trailingLineExtra: CGFloat = currentString.hasSuffix("\n")
+                ? layoutManager.defaultLineHeight(for: font)
+                : 0
+            let measured = ceil(usedRect.height + trailingLineExtra + inset.height * 2.0)
             let clamped = min(130, max(minSingleLineHeight, measured))
+
+            let targetTextHeight = max(clamped, currentScrollView?.contentSize.height ?? clamped)
+            if currentString.count > 0 && measured <= 130, abs(textView.frame.height - targetTextHeight) > 0.5 {
+                textView.setFrameSize(NSSize(width: availableWidth, height: targetTextHeight))
+            }
+
             if abs(clamped - dynamicHeight) > 0.5 {
                 DispatchQueue.main.async {
                     self.dynamicHeight = clamped

@@ -32,6 +32,7 @@ typedef struct {
     char *model_name;
     char *reply_to_message_id;
     char *reply_quote;
+    char *web_sources_json;
     int64_t created_at;
     int64_t sequence;
 } ollamac_message_t;
@@ -114,6 +115,12 @@ int ollamac_store_update_message_content(
     const char *content,
     const char *thinking,
     int64_t updated_at
+);
+
+int ollamac_store_update_message_web_sources(
+    ollamac_store_t *store,
+    const char *id,
+    const char *web_sources_json
 );
 
 int ollamac_store_delete_message(ollamac_store_t *store, const char *id);

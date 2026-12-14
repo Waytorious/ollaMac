@@ -58,16 +58,35 @@ static void rollback_tx(sqlite3 *db) {
     exec_sql(db, "ROLLBACK;", NULL, 0);
 }
 
-/// Normalizes multiline content/thinking into a compact single-line preview capped at 160 bytes
-/// (trimming safely on UTF-8 codepoint boundaries).
+static const char *skip_leading_think_tag(const char *src) {
+    if (!src) return "";
+    const char *p = src;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (strncmp(p, "<think>", 7) == 0) {
+        const char *close = strstr(p + 7, "</think>");
+        if (close) {
+            close += 8;
+            while (*close == ' ' || *close == '\t' || *close == '\n' || *close == '\r') close++;
+            if (*close != '\0') {
+                return close;
+            }
+        }
+    }
+    return src;
+}
+
+/// Normalizes multiline content/thinking into a compact single-line preview capped at 220 bytes
+/// (skipping leading <think> blocks and trimming safely on UTF-8 codepoint boundaries).
 static void make_preview(const char *content, const char *thinking, char *out_buf, size_t out_size) {
     if (!out_buf || out_size == 0) {
         return;
     }
-    const char *src = (content && content[0] != '\0') ? content : nonnull_str(thinking);
+    const char *src = (content && content[0] != '\0')
+        ? skip_leading_think_tag(content)
+        : nonnull_str(thinking);
     size_t max_chars = out_size - 1;
-    if (max_chars > 160) {
-        max_chars = 160;
+    if (max_chars > 220) {
+        max_chars = 220;
     }
 
     size_t i = 0;
@@ -201,7 +220,8 @@ static int init_schema(sqlite3 *db, char *err_buf, size_t err_size) {
     if (exec_sql(db, kSchemaSQL, err_buf, err_size) != 0) return -1;
     if (ensure_message_column(db, "reply_to_message_id", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
     if (ensure_message_column(db, "reply_quote", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
-    return exec_sql(db, "PRAGMA user_version = 2;", err_buf, err_size);
+    if (ensure_message_column(db, "web_sources_json", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
+    return exec_sql(db, "PRAGMA user_version = 3;", err_buf, err_size);
 }
 
 ollamac_store_t *ollamac_store_open(const char *db_path, char *err_buf, size_t err_size) {
@@ -516,8 +536,8 @@ int ollamac_store_insert_message(ollamac_store_t *store, const ollamac_message_t
     }
 
     static const char *ins_sql =
-        "INSERT INTO messages (id, conversation_id, role, content, thinking, model_name, reply_to_message_id, reply_quote, created_at, sequence) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);";
+        "INSERT INTO messages (id, conversation_id, role, content, thinking, model_name, reply_to_message_id, reply_quote, web_sources_json, created_at, sequence) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);";
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(store->db, ins_sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -534,8 +554,9 @@ int ollamac_store_insert_message(ollamac_store_t *store, const ollamac_message_t
     sqlite3_bind_text(stmt, 6, nonnull_str(msg->model_name), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 7, nonnull_str(msg->reply_to_message_id), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 8, nonnull_str(msg->reply_quote), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 9, msg->created_at);
-    sqlite3_bind_int64(stmt, 10, msg->sequence);
+    sqlite3_bind_text(stmt, 9, nonnull_str(msg->web_sources_json), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 10, msg->created_at);
+    sqlite3_bind_int64(stmt, 11, msg->sequence);
 
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -695,6 +716,34 @@ int ollamac_store_update_message_content(
     return commit_rc;
 }
 
+int ollamac_store_update_message_web_sources(
+    ollamac_store_t *store,
+    const char *id,
+    const char *web_sources_json
+) {
+    if (!store || !id || id[0] == '\0') {
+        return -1;
+    }
+    pthread_mutex_lock(&store->mu);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(
+            store->db,
+            "UPDATE messages SET web_sources_json = ?2 WHERE id = ?1;",
+            -1,
+            &stmt,
+            NULL
+        ) != SQLITE_OK) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, nonnull_str(web_sources_json), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&store->mu);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
 int ollamac_store_delete_message(ollamac_store_t *store, const char *id) {
     if (!store || !id || id[0] == '\0') {
         return -1;
@@ -754,7 +803,7 @@ int ollamac_store_list_messages(
     *out_count = 0;
 
     static const char *sql =
-        "SELECT id, conversation_id, role, content, thinking, model_name, reply_to_message_id, reply_quote, created_at, sequence "
+        "SELECT id, conversation_id, role, content, thinking, model_name, reply_to_message_id, reply_quote, web_sources_json, created_at, sequence "
         "FROM messages "
         "WHERE conversation_id = ?1 "
         "ORDER BY sequence ASC, created_at ASC;";
@@ -794,8 +843,9 @@ int ollamac_store_list_messages(
         m->model_name = dup_col_text(stmt, 5);
         m->reply_to_message_id = dup_col_text(stmt, 6);
         m->reply_quote = dup_col_text(stmt, 7);
-        m->created_at = sqlite3_column_int64(stmt, 8);
-        m->sequence = sqlite3_column_int64(stmt, 9);
+        m->web_sources_json = dup_col_text(stmt, 8);
+        m->created_at = sqlite3_column_int64(stmt, 9);
+        m->sequence = sqlite3_column_int64(stmt, 10);
     }
 
     sqlite3_finalize(stmt);
@@ -824,6 +874,7 @@ void ollamac_store_free_messages(ollamac_message_t *items, size_t count) {
         free(items[i].model_name);
         free(items[i].reply_to_message_id);
         free(items[i].reply_quote);
+        free(items[i].web_sources_json);
     }
     free(items);
 }

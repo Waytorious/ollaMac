@@ -12,6 +12,7 @@ struct MessageBubbleView: View {
     let hideThinkingByDefault: Bool
     let outgoingGradientDepth: Int
     let maxContentWidth: CGFloat
+    let rowWidth: CGFloat
     let referencedMessage: MessageRecord?
     let isHighlighted: Bool
     let isLastAssistantMessage: Bool
@@ -41,9 +42,10 @@ struct MessageBubbleView: View {
     }
 
     var body: some View {
+        let minSideMargin = max(isOutgoing ? 52 : 70, rowWidth - maxContentWidth - 32)
         HStack(alignment: .bottom, spacing: 6) {
             if isOutgoing {
-                Spacer(minLength: 52)
+                Spacer(minLength: minSideMargin)
                 if !isStreaming && !message.content.isEmpty {
                     UserMessageCopyButton(messageContent: message.content)
                 }
@@ -148,7 +150,6 @@ struct MessageBubbleView: View {
                     }
                 }
             }
-            .frame(maxWidth: maxContentWidth, alignment: isOutgoing ? .trailing : .leading)
             .overlay(
                 RoundedRectangle(cornerRadius: 17, style: .continuous)
                     .stroke(Color.accentColor.opacity(isHighlighted ? 0.75 : 0.0), lineWidth: 2)
@@ -190,7 +191,7 @@ struct MessageBubbleView: View {
                     )
                 }
 
-                Spacer(minLength: 70)
+                Spacer(minLength: minSideMargin)
             }
         }
         .swipeToReply(enabled: canInteract) {
@@ -387,7 +388,6 @@ private struct QuotedReplyPreviewBubble: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(isOutgoing ? Color.black.opacity(0.14) : Color(NSColor.controlBackgroundColor).opacity(0.55))

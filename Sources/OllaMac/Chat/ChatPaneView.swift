@@ -227,6 +227,7 @@ struct ChatPaneView: View {
         GeometryReader { geo in
             let rawWidth = min(580, max(240, geo.size.width - 150))
             let maxBubbleWidth = floor(rawWidth / 8.0) * 8.0
+            let rowAvailableWidth = max(240, geo.size.width - 36)
             let allMessages = chatController.messages
             let hiddenCount = max(0, allMessages.count - visibleMessageLimit)
             let visibleMessages = hiddenCount > 0 ? Array(allMessages.suffix(visibleMessageLimit)) : allMessages
@@ -282,6 +283,7 @@ struct ChatPaneView: View {
                                     hideThinkingByDefault: hideThinkingByDefault,
                                     outgoingGradientDepth: indexFromBottom,
                                     maxContentWidth: maxBubbleWidth,
+                                    rowWidth: rowAvailableWidth,
                                     referencedMessage: refMsg,
                                     isHighlighted: highlightedMessageId == msg.id,
                                     isLastAssistantMessage: msg.id == lastAssistantId,

@@ -125,15 +125,70 @@ public struct RunningModelInfo: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct OllamaToolCall: Equatable, Sendable {
+    public let id: String?
+    public let index: Int?
+    public let name: String
+    public let argumentsJSON: String
+
+    public init(id: String? = nil, index: Int? = nil, name: String, argumentsJSON: String = "{}") {
+        self.id = id
+        self.index = index
+        self.name = name
+        self.argumentsJSON = argumentsJSON
+    }
+
+    public func argumentsDictionary() -> [String: Any] {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return dict
+    }
+
+    public func stringArgument(_ key: String) -> String? {
+        let dict = argumentsDictionary()
+        if let s = dict[key] as? String {
+            return s
+        }
+        return nil
+    }
+
+    public func toPayloadDictionary() -> [String: Any] {
+        var fn: [String: Any] = [
+            "name": name,
+            "arguments": argumentsDictionary()
+        ]
+        if let index {
+            fn["index"] = index
+        }
+        var dict: [String: Any] = ["function": fn]
+        if let id {
+            dict["id"] = id
+        }
+        return dict
+    }
+}
+
 public struct OllamaChatMessage: Equatable, Sendable {
     public let role: String
     public let content: String
     public let images: [String]
+    public let toolCalls: [OllamaToolCall]
+    public let toolName: String
 
-    public init(role: String, content: String, images: [String] = []) {
+    public init(
+        role: String,
+        content: String,
+        images: [String] = [],
+        toolCalls: [OllamaToolCall] = [],
+        toolName: String = ""
+    ) {
         self.role = role
         self.content = content
         self.images = images
+        self.toolCalls = toolCalls
+        self.toolName = toolName
     }
 }
 

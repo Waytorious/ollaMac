@@ -134,28 +134,11 @@ struct SidebarView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    SidebarSearchField(text: $searchText, placeholder: "Search")
-                        .frame(height: 26)
-
-                    Button(action: {
-                        _ = chatController.createNewConversation()
-                        DispatchQueue.main.async {
-                            NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
-                        }
-                    }) {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(Color(NSColor.labelColor))
-                            .frame(width: 28, height: 26)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                    .help("New Chat (⌘N)")
-                }
-                .padding(.top, 4)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+                SidebarSearchField(text: $searchText, placeholder: "Search")
+                    .frame(height: 26)
+                    .padding(.top, 4)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
 
                 Divider()
                     .opacity(0.45)
@@ -243,14 +226,17 @@ struct SidebarView: View {
                                 )
                         }
                         if !hit.snippet.isEmpty {
-                            Text(hit.snippet)
-                                .font(.system(size: 11))
-                                .foregroundColor(
-                                    chatController.selectedConversationId == hit.conversationId
-                                        ? Color.white.opacity(0.85)
-                                        : .secondary
-                                )
-                                .lineLimit(2)
+                            let hitSelected = chatController.selectedConversationId == hit.conversationId
+                            let hitTextColor = hitSelected ? NSColor.white.withAlphaComponent(0.9) : NSColor.secondaryLabelColor
+                            let hitCodeColor = hitSelected ? NSColor.white : NSColor.labelColor
+                            InlineRichTextBuilder.buildSwiftUIText(
+                                ConversationRowView.formattedSnippetSource(hit.snippet),
+                                size: 11,
+                                color: hitTextColor,
+                                codeColor: hitCodeColor
+                            )
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .padding(.horizontal, 10)
@@ -356,7 +342,7 @@ private struct ConversationRowView: View {
 
     private var previewText: String {
         if !conversation.lastPreview.isEmpty {
-            return Self.cleanSnippet(conversation.lastPreview)
+            return Self.formattedSnippetSource(conversation.lastPreview)
         }
         return conversation.modelName.isEmpty ? "No messages yet" : conversation.modelName
     }
@@ -411,11 +397,16 @@ private struct ConversationRowView: View {
                         .foregroundColor(isSelected ? Color.white.opacity(0.85) : Color(NSColor.secondaryLabelColor))
                 }
 
-                Text(previewText)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(isSelected ? Color.white.opacity(0.85) : Color(NSColor.secondaryLabelColor))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                let previewColor = isSelected ? NSColor.white.withAlphaComponent(0.9) : NSColor.secondaryLabelColor
+                let previewCodeColor = isSelected ? NSColor.white : NSColor.labelColor
+                InlineRichTextBuilder.buildSwiftUIText(
+                    previewText,
+                    size: 11.5,
+                    color: previewColor,
+                    codeColor: previewCodeColor
+                )
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -439,20 +430,46 @@ private struct ConversationRowView: View {
         }
     }
 
-    private static func cleanSnippet(_ raw: String) -> String {
-        var s = raw
-            .replacingOccurrences(of: "<think>", with: "")
-            .replacingOccurrences(of: "</think>", with: " ")
-            .replacingOccurrences(of: "```", with: "")
-            .replacingOccurrences(of: "**", with: "")
-            .replacingOccurrences(of: "__", with: "")
-            .replacingOccurrences(of: "`", with: "")
-            .replacingOccurrences(of: "$$", with: "")
-            .replacingOccurrences(of: "$", with: "")
-        while s.hasPrefix("#") {
-            s.removeFirst()
+    static func formattedSnippetSource(_ raw: String) -> String {
+        let stripped = ChatController.stripInlineThinkTags(from: raw)
+        let base = stripped.answer.isEmpty ? stripped.thinking : stripped.answer
+        var cleanedLines: [String] = []
+        for rawLine in base.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("```") {
+                continue
+            }
+            while line.hasPrefix("#") {
+                line.removeFirst()
+            }
+            if line.hasPrefix("> ") {
+                line.removeFirst(2)
+            } else if line == ">" {
+                continue
+            }
+            line = line.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("+ ") {
+                line = "• " + line.dropFirst(2)
+            }
+            line = line.replacingOccurrences(of: "$$", with: "$")
+            if !line.isEmpty {
+                cleanedLines.append(line)
+            }
         }
-        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        var joined = cleanedLines.joined(separator: " ")
+        if joined.contains("**") {
+            let boldParts = joined.components(separatedBy: "**").count - 1
+            if boldParts % 2 == 1 {
+                joined.append("**")
+            }
+        }
+        if joined.contains("`") {
+            let tickCount = joined.filter { $0 == "`" }.count
+            if tickCount % 2 == 1 {
+                joined.append("`")
+            }
+        }
+        return joined.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

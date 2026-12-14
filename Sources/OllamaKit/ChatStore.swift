@@ -38,6 +38,7 @@ public struct MessageRecord: Identifiable, Equatable, Sendable {
     public var modelName: String
     public var replyToMessageId: String
     public var replyQuote: String
+    public var webSourcesJSON: String
     public var createdAt: Int64
     public var sequence: Int64
 
@@ -50,6 +51,7 @@ public struct MessageRecord: Identifiable, Equatable, Sendable {
         modelName: String = "",
         replyToMessageId: String = "",
         replyQuote: String = "",
+        webSourcesJSON: String = "",
         createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         sequence: Int64
     ) {
@@ -61,6 +63,7 @@ public struct MessageRecord: Identifiable, Equatable, Sendable {
         self.modelName = modelName
         self.replyToMessageId = replyToMessageId
         self.replyQuote = replyQuote
+        self.webSourcesJSON = webSourcesJSON
         self.createdAt = createdAt
         self.sequence = sequence
     }
@@ -296,19 +299,22 @@ public final class ChatStore: @unchecked Sendable {
         ) { idPtr, convPtr, rolePtr, contentPtr, thinkingPtr, modelPtr in
             message.replyToMessageId.withCString { replyIdPtr in
                 message.replyQuote.withCString { replyQuotePtr in
-                    var m = ollamac_message_t(
-                        id: UnsafeMutablePointer(mutating: idPtr),
-                        conversation_id: UnsafeMutablePointer(mutating: convPtr),
-                        role: UnsafeMutablePointer(mutating: rolePtr),
-                        content: UnsafeMutablePointer(mutating: contentPtr),
-                        thinking: UnsafeMutablePointer(mutating: thinkingPtr),
-                        model_name: UnsafeMutablePointer(mutating: modelPtr),
-                        reply_to_message_id: UnsafeMutablePointer(mutating: replyIdPtr),
-                        reply_quote: UnsafeMutablePointer(mutating: replyQuotePtr),
-                        created_at: message.createdAt,
-                        sequence: message.sequence
-                    )
-                    return ollamac_store_insert_message(handle, &m)
+                    message.webSourcesJSON.withCString { webSourcesPtr in
+                        var m = ollamac_message_t(
+                            id: UnsafeMutablePointer(mutating: idPtr),
+                            conversation_id: UnsafeMutablePointer(mutating: convPtr),
+                            role: UnsafeMutablePointer(mutating: rolePtr),
+                            content: UnsafeMutablePointer(mutating: contentPtr),
+                            thinking: UnsafeMutablePointer(mutating: thinkingPtr),
+                            model_name: UnsafeMutablePointer(mutating: modelPtr),
+                            reply_to_message_id: UnsafeMutablePointer(mutating: replyIdPtr),
+                            reply_quote: UnsafeMutablePointer(mutating: replyQuotePtr),
+                            web_sources_json: UnsafeMutablePointer(mutating: webSourcesPtr),
+                            created_at: message.createdAt,
+                            sequence: message.sequence
+                        )
+                        return ollamac_store_insert_message(handle, &m)
+                    }
                 }
             }
         }
@@ -328,6 +334,17 @@ public final class ChatStore: @unchecked Sendable {
         }
         if rc != 0 {
             throw ChatStoreError.operationFailed("Failed to update message.")
+        }
+    }
+
+    public func updateMessageWebSources(id: String, webSourcesJSON: String) throws {
+        let rc = id.withCString { idPtr in
+            webSourcesJSON.withCString { jsonPtr in
+                ollamac_store_update_message_web_sources(handle, idPtr, jsonPtr)
+            }
+        }
+        if rc != 0 {
+            throw ChatStoreError.operationFailed("Failed to update message web sources.")
         }
     }
 
@@ -361,6 +378,7 @@ public final class ChatStore: @unchecked Sendable {
                 modelName: String(cString: item.model_name),
                 replyToMessageId: String(cString: item.reply_to_message_id),
                 replyQuote: String(cString: item.reply_quote),
+                webSourcesJSON: String(cString: item.web_sources_json),
                 createdAt: item.created_at,
                 sequence: item.sequence
             )

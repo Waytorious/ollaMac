@@ -58,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settingsStore: settingsStore,
             onOpenModels: { [weak self] in self?.openModelManager() },
             onOpenSettings: { [weak self] in self?.openSettings() },
+            onNewChat: { [weak self] in self?.newChatAction(nil) },
             onRestartOllama: { [weak self] in self?.restartManagedOllama() },
             onFocusSearch: { NotificationCenter.default.post(name: .ollamacFocusSearch, object: nil) }
         )

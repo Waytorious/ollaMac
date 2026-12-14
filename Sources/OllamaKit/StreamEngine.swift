@@ -46,6 +46,7 @@ public enum OllamaStreamEvent: Equatable, Sendable {
         evalCount: Int64,
         evalDuration: Int64
     )
+    case toolCalls([OllamaToolCall])
     case pullProgress(
         status: String,
         digest: String,

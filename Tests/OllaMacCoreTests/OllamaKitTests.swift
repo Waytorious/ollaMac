@@ -658,9 +658,233 @@ struct OllamaKitTests {
         #expect(wikiItems[0].snippet == "The iPhone 18 Pro is a smartphone.")
 
         let derived = OllamaWebSearch.deriveSearchQuery(from: "and the price?", recentUserMessages: ["Tell me about iPhone 18 Pro"])
-        #expect(derived.contains("iPhone 18 Pro"))
-        #expect(OllamaWebSearch.shouldSearchWeb(for: "hi") == false)
-        #expect(OllamaWebSearch.shouldSearchWeb(for: "Check https://ollama.com please") == true)
+        #expect(derived.lowercased().contains("iphone 18 pro"))
+        #expect(OllamaWebSearch.shouldSearchForNonToolModel(for: "hi") == false)
+        #expect(OllamaWebSearch.shouldSearchForNonToolModel(for: "Try again") == false)
+        #expect(OllamaWebSearch.shouldSearchForNonToolModel(for: "Explain recursion briefly.") == false)
+        #expect(OllamaWebSearch.shouldSearchForNonToolModel(for: "What is the weather in Tokyo today?") == true)
+        #expect(OllamaWebSearch.shouldSearchForNonToolModel(for: "Check https://ollama.com please") == true)
+    }
+
+    @Test func streamingToolCallsSystemOrderingAndWebGating() async throws {
+        let server = try LoopbackMockHTTPServer()
+        defer { server.stop() }
+
+        // 1. Direct OllamaClient.streamChat decoding of streaming tool_calls
+        server.enqueueResponse(
+            chunks: [
+                "{\"model\":\"gemma4:12b\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"index\":0,\"name\":\"web_search\",\"arguments\":{\"query\":\"Tokyo weather today\"}}}]},\"done\":false}\n",
+                "{\"model\":\"gemma4:12b\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+            ],
+            delayBetweenChunksMs: 0
+        )
+
+        let client = OllamaClient(host: "http://127.0.0.1:\(server.port)")
+        var decodedCalls: [OllamaToolCall] = []
+        for try await event in client.streamChat(
+            model: "gemma4:12b",
+            messages: [OllamaChatMessage(role: "user", content: "Weather in Tokyo?")],
+            tools: OllamaWebSearch.ollamaToolDefinitions
+        ) {
+            if case .toolCalls(let calls) = event {
+                decodedCalls.append(contentsOf: calls)
+            }
+        }
+        #expect(decodedCalls.count == 1)
+        #expect(decodedCalls[0].name == "web_search")
+        #expect(decodedCalls[0].stringArgument("query") == "Tokyo weather today")
+
+        // 2. ChatController with tool-capable model + Web ON + System Instructions set:
+        //    - Uses deterministic route handlers so parallel /api/tags + /api/ps never race.
+        //    - When model replies directly without calling web tools, webSources stays empty!
+        //    - Outgoing /api/chat payload has ONLY ONE role=system at index 0, BEFORE role=user.
+        server.clearRecordedRequests()
+        server.setJSONRoute(
+            path: "/api/tags",
+            body: "{\"models\":[{\"name\":\"gemma4:12b\",\"digest\":\"sha256:g4\",\"size\":1000,\"details\":{\"family\":\"gemma4\",\"parameter_size\":\"12B\",\"quantization_level\":\"Q4\"}}]}"
+        )
+        server.setJSONRoute(
+            path: "/api/show",
+            body: "{\"capabilities\":[\"completion\",\"tools\",\"thinking\"]}"
+        )
+        server.setJSONRoute(
+            path: "/api/ps",
+            body: "{\"models\":[]}"
+        )
+        server.enqueueResponse(
+            chunks: [
+                "{\"model\":\"gemma4:12b\",\"message\":{\"role\":\"assistant\",\"content\":\"Hello directly without searching!\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+            ],
+            delayBetweenChunksMs: 0
+        )
+
+        let store = try ChatStore(path: ":memory:")
+        let suiteName = "ollamac.tooltest.\(UUID().uuidString)"
+        let (controller, convId) = await MainActor.run { () -> (ChatController, String) in
+            let defaults = UserDefaults(suiteName: suiteName)!
+            let settings = OllamaSettingsStore(defaults: defaults)
+            settings.generation.systemPrompt = "Keep answers crisp."
+            let ctrl = ChatController(store: store, client: client, settingsStore: settings)
+            let conv = ctrl.createNewConversation(modelName: "gemma4:12b")
+            ctrl.setWebAccessEnabled(true, for: conv.id)
+            ctrl.selectConversation(id: conv.id)
+            return (ctrl, conv.id)
+        }
+
+        await controller.refreshModels()
+        await controller.sendMessage(text: "Explain recursion briefly.", conversationId: convId)
+
+        let (msgs, storedSources) = await MainActor.run {
+            (controller.messages, controller.webSourcesByMessageId)
+        }
+        let assistantMsg = try #require(msgs.last(where: { $0.role == "assistant" }))
+        #expect(assistantMsg.content == "Hello directly without searching!")
+        #expect((storedSources[assistantMsg.id] ?? []).isEmpty)
+
+        let recorded = server.recordedRequests()
+        let chatBodyStr = try #require(recorded.last(where: { $0.path == "/api/chat" })?.body)
+        let chatJSON = try #require(JSONSerialization.jsonObject(with: Data(chatBodyStr.utf8)) as? [String: Any])
+        let sentTools = try #require(chatJSON["tools"] as? [[String: Any]])
+        #expect(sentTools.count == 2)
+        let sentMessages = try #require(chatJSON["messages"] as? [[String: Any]])
+        #expect(sentMessages.count == 2)
+        #expect(sentMessages[0]["role"] as? String == "system")
+        #expect(sentMessages[1]["role"] as? String == "user")
+        let sysContent = try #require(sentMessages[0]["content"] as? String)
+        #expect(sysContent.contains("Keep answers crisp."))
+        #expect(sysContent.contains("web_search"))
+
+        // 3. Persistence round-trip for persisted web sources in ChatStore
+        let item = WebSearchResultItem(
+            title: "Swift Evolution",
+            url: "https://swift.org",
+            snippet: "Official Swift documentation.",
+            sourceKind: "Web"
+        )
+        let encoded = String(data: try JSONEncoder().encode([item]), encoding: .utf8) ?? ""
+        try store.updateMessageWebSources(id: assistantMsg.id, webSourcesJSON: encoded)
+        await MainActor.run {
+            controller.selectConversation(id: convId)
+        }
+        let reloadedSources = await MainActor.run {
+            controller.webSourcesByMessageId[assistantMsg.id] ?? []
+        }
+        #expect(reloadedSources.count == 1)
+        #expect(reloadedSources[0].url == "https://swift.org")
+    }
+
+    @Test func visualMarkdownExportClosesDetailsOutsideAnswerAndPreservesPreview() async throws {
+        let store = try ChatStore(path: ":memory:")
+        let suiteName = "ollamac.exporttest.\(UUID().uuidString)"
+        let exported: String = try await MainActor.run {
+            let defaults = UserDefaults(suiteName: suiteName)!
+            let ctrl = ChatController(store: store, settingsStore: OllamaSettingsStore(defaults: defaults))
+            let conv = ctrl.createNewConversation(modelName: "gemma4:12b")
+
+            try store.insertMessage(MessageRecord(
+                conversationId: conv.id,
+                role: "user",
+                content: "How does gravity work?",
+                modelName: "",
+                createdAt: 1000,
+                sequence: 1
+            ))
+            try store.insertMessage(MessageRecord(
+                conversationId: conv.id,
+                role: "assistant",
+                content: "<think>Check equation:\n```swift\nlet g = 9.81\n</think>\nGravity curves spacetime around mass.",
+                thinking: "",
+                modelName: "gemma4:12b",
+                createdAt: 1001,
+                sequence: 2
+            ))
+            try store.insertMessage(MessageRecord(
+                conversationId: conv.id,
+                role: "assistant",
+                content: "Final visible conclusion.",
+                thinking: "Internal note with unclosed fence:\n```python\nx = 1",
+                modelName: "gemma4:12b",
+                createdAt: 1002,
+                sequence: 3
+            ))
+
+            guard let md = ctrl.exportConversationVisualMarkdown(id: conv.id) else {
+                throw CancellationError()
+            }
+            return md
+        }
+
+        // Verify no 4-space indented HTML tags that CommonMark would turn into code blocks
+        for line in exported.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("<details") || trimmed.hasPrefix("</details>") || trimmed.hasPrefix("<summary") {
+                #expect(!line.hasPrefix("    "))
+            }
+        }
+
+        let detailsRange = try #require(exported.range(of: "</details>", options: .backwards))
+        let answerRange = try #require(exported.range(of: "Final visible conclusion."))
+        #expect(answerRange.lowerBound > detailsRange.upperBound)
+        #expect(exported.contains("Gravity curves spacetime around mass."))
+        #expect(!exported.contains("<think>"))
+
+        // Verify SQLite last_preview skips leading <think> block and preserves visible formatting
+        let convs = try store.listConversations()
+        #expect(convs.count == 1)
+        let msgForPreview = MessageRecord(
+            conversationId: convs[0].id,
+            role: "assistant",
+            content: "<think>Hidden chain of thought</think>\nHere is **important** `code`!",
+            modelName: "gemma4:12b",
+            createdAt: 1003,
+            sequence: 4
+        )
+        try store.insertMessage(msgForPreview)
+        let updatedConvs = try store.listConversations()
+        #expect(updatedConvs[0].lastPreview == "Here is **important** `code`!")
+    }
+
+    @Test func webSearchRelevanceFilteringAndDuckDuckGoParsing() {
+        let items = [
+            WebSearchResultItem(
+                title: "Elijah Higgins - Wikipedia",
+                url: "https://en.wikipedia.org/wiki/Elijah_Higgins",
+                snippet: "Elijah Higgins is an American football tight end for the Arizona Cardinals.",
+                sourceKind: "Web"
+            ),
+            WebSearchResultItem(
+                title: "2026 Ford Mustang Dark Horse specs and track review",
+                url: "https://example.com/mustang",
+                snippet: "The 2026 Ford Mustang Dark Horse features a naturally aspirated 5.0L V8.",
+                sourceKind: "News"
+            ),
+            WebSearchResultItem(
+                title: "American Idol season finale recap",
+                url: "https://example.com/idol",
+                snippet: "Singers competed for the championship title.",
+                sourceKind: "News"
+            )
+        ]
+
+        let filtered = OllamaWebSearch.filterByRelevance(items: items, query: "2026 Ford Mustang")
+        #expect(filtered.count == 1)
+        #expect(filtered[0].url == "https://example.com/mustang")
+
+        let ddgSample = """
+        {
+          "Heading": "Ollama",
+          "AbstractText": "Ollama is a tool for running large language models locally.",
+          "AbstractURL": "https://ollama.com",
+          "RelatedTopics": [
+            {"Text": "Llama 3 - Open-weights language model by Meta.", "FirstURL": "https://example.com/llama3"}
+          ]
+        }
+        """
+        let ddgItems = OllamaWebSearch.parseDuckDuckGoJSON(Data(ddgSample.utf8))
+        #expect(ddgItems.count == 2)
+        #expect(ddgItems[0].title == "Ollama")
+        #expect(ddgItems[0].url == "https://ollama.com")
+        #expect(ddgItems[1].sourceKind == "Knowledge")
     }
 
     // MARK: - Test Fixtures
@@ -785,10 +1009,22 @@ struct OllamaKitTests {
 
 /// Minimal in-process loopback HTTP/1.1 mock server for chunked NDJSON tests.
 private final class LoopbackMockHTTPServer: @unchecked Sendable {
+    struct RecordedRequest: Sendable {
+        let path: String
+        let body: String
+    }
+
+    private enum QueuedResponse {
+        case chunked(chunks: [String], delayMs: Int)
+        case json(body: String)
+    }
+
     let port: UInt16
     private let listenFD: Int32
     private let lock = NSLock()
-    private var queued: [(chunks: [String], delayMs: Int)] = []
+    private var queued: [QueuedResponse] = []
+    private var jsonRoutes: [String: String] = [:]
+    private var capturedRequests: [RecordedRequest] = []
     private var stopped = false
     private var thread: Thread?
 
@@ -836,8 +1072,32 @@ private final class LoopbackMockHTTPServer: @unchecked Sendable {
 
     func enqueueResponse(chunks: [String], delayBetweenChunksMs: Int) {
         lock.lock()
-        queued.append((chunks, delayBetweenChunksMs))
+        queued.append(.chunked(chunks: chunks, delayMs: delayBetweenChunksMs))
         lock.unlock()
+    }
+
+    func enqueueJSONResponse(_ body: String) {
+        lock.lock()
+        queued.append(.json(body: body))
+        lock.unlock()
+    }
+
+    func setJSONRoute(path: String, body: String) {
+        lock.lock()
+        jsonRoutes[path] = body
+        lock.unlock()
+    }
+
+    func clearRecordedRequests() {
+        lock.lock()
+        capturedRequests.removeAll()
+        lock.unlock()
+    }
+
+    func recordedRequests() -> [RecordedRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return capturedRequests
     }
 
     func stop() {
@@ -845,6 +1105,49 @@ private final class LoopbackMockHTTPServer: @unchecked Sendable {
         stopped = true
         lock.unlock()
         Darwin.close(listenFD)
+    }
+
+    private func readRequest(from clientFD: Int32) -> RecordedRequest {
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var rawData = Data()
+        var headerEndOffset: Int?
+        var contentLength = 0
+        var buf = [UInt8](repeating: 0, count: 8192)
+        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+
+        while true {
+            let n = Darwin.recv(clientFD, &buf, buf.count, 0)
+            if n <= 0 { break }
+            rawData.append(contentsOf: buf[0..<n])
+            if headerEndOffset == nil, let range = rawData.range(of: sep) {
+                headerEndOffset = range.upperBound
+                let headerStr = String(data: rawData[..<range.lowerBound], encoding: .utf8) ?? ""
+                for line in headerStr.components(separatedBy: "\r\n") {
+                    if line.lowercased().hasPrefix("content-length:") {
+                        let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                        contentLength = Int(val) ?? 0
+                    }
+                }
+            }
+            if let end = headerEndOffset, rawData.count >= end + contentLength {
+                break
+            }
+        }
+
+        let headerText = headerEndOffset.flatMap { String(data: rawData[..<$0], encoding: .utf8) } ?? ""
+        let firstLine = headerText.components(separatedBy: "\r\n").first ?? ""
+        let parts = firstLine.components(separatedBy: " ")
+        let path = parts.count >= 2 ? parts[1] : ""
+        let body: String
+        if let end = headerEndOffset, end < rawData.count {
+            let bodyEnd = min(rawData.count, end + contentLength)
+            body = String(data: rawData[end..<bodyEnd], encoding: .utf8) ?? ""
+        } else {
+            body = ""
+        }
+        return RecordedRequest(path: path, body: body)
     }
 
     private func acceptLoop() {
@@ -860,25 +1163,35 @@ private final class LoopbackMockHTTPServer: @unchecked Sendable {
                 break
             }
 
-            // Drain HTTP request headers/body briefly so client write doesn't EPIPE.
-            var buf = [UInt8](repeating: 0, count: 4096)
-            _ = Darwin.recv(clientFD, &buf, buf.count, 0)
-
+            let req = readRequest(from: clientFD)
             lock.lock()
-            let next = queued.isEmpty ? (chunks: ["{\"done\":true}\n"], delayMs: 0) : queued.removeFirst()
+            capturedRequests.append(req)
+            let next: QueuedResponse
+            if let routeBody = jsonRoutes[req.path] {
+                next = .json(body: routeBody)
+            } else {
+                next = queued.isEmpty ? .chunked(chunks: ["{\"done\":true}\n"], delayMs: 0) : queued.removeFirst()
+            }
             lock.unlock()
 
-            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-            sendAll(fd: clientFD, string: header)
+            switch next {
+            case .chunked(let chunks, let delayMs):
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                sendAll(fd: clientFD, string: header)
 
-            for chunk in next.chunks {
-                let hexLen = String(chunk.utf8.count, radix: 16)
-                sendAll(fd: clientFD, string: "\(hexLen)\r\n\(chunk)\r\n")
-                if next.delayMs > 0 {
-                    usleep(useconds_t(next.delayMs * 1000))
+                for chunk in chunks {
+                    let hexLen = String(chunk.utf8.count, radix: 16)
+                    sendAll(fd: clientFD, string: "\(hexLen)\r\n\(chunk)\r\n")
+                    if delayMs > 0 {
+                        usleep(useconds_t(delayMs * 1000))
+                    }
                 }
+                sendAll(fd: clientFD, string: "0\r\n\r\n")
+            case .json(let body):
+                let bodyLen = body.utf8.count
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(bodyLen)\r\nConnection: close\r\n\r\n"
+                sendAll(fd: clientFD, string: header + body)
             }
-            sendAll(fd: clientFD, string: "0\r\n\r\n")
             Darwin.close(clientFD)
         }
     }

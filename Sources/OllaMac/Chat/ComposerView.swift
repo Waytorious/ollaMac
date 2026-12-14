@@ -285,6 +285,9 @@ struct ComposerView: View {
             syncComposerState(to: newId)
         }
         .onChange(of: draftText) { newValue in
+            if newValue.isEmpty && editorHeight > 28 {
+                editorHeight = 28
+            }
             if editingMessage == nil, let convId = chatController.selectedConversationId {
                 chatController.setDraftText(newValue, for: convId)
             }
@@ -331,6 +334,7 @@ struct ComposerView: View {
             let updatedText = draftText
             editingMessage = nil
             draftText = ""
+            editorHeight = 28
             onSubmitEdit(editTarget, updatedText)
             return
         }
@@ -338,6 +342,7 @@ struct ComposerView: View {
         let text = draftText
         let attachments = stagedAttachments
         draftText = ""
+        editorHeight = 28
         stagedAttachments = []
         if let convId = chatController.selectedConversationId {
             chatController.setDraftText("", for: convId)
@@ -350,6 +355,7 @@ struct ComposerView: View {
         if editingMessage != nil {
             editingMessage = nil
             draftText = ""
+            editorHeight = 28
         } else if replyTarget != nil {
             replyTarget = nil
         }

@@ -315,7 +315,8 @@ public final class OllamaClient: @unchecked Sendable {
         messages: [OllamaChatMessage],
         think: Bool? = nil,
         options: [String: Any] = [:],
-        keepAlive: String? = nil
+        keepAlive: String? = nil,
+        tools: [[String: Any]] = []
     ) -> AsyncThrowingStream<OllamaStreamEvent, Error> {
         var payloadDict: [String: Any] = [
             "model": model,
@@ -327,6 +328,12 @@ public final class OllamaClient: @unchecked Sendable {
                 ]
                 if !msg.images.isEmpty {
                     item["images"] = msg.images
+                }
+                if !msg.toolCalls.isEmpty {
+                    item["tool_calls"] = msg.toolCalls.map { $0.toPayloadDictionary() }
+                }
+                if !msg.toolName.isEmpty {
+                    item["tool_name"] = msg.toolName
                 }
                 return item
             }
@@ -342,6 +349,9 @@ public final class OllamaClient: @unchecked Sendable {
             if !trimmed.isEmpty {
                 payloadDict["keep_alive"] = trimmed
             }
+        }
+        if !tools.isEmpty {
+            payloadDict["tools"] = tools
         }
 
         guard let body = try? JSONSerialization.data(withJSONObject: payloadDict) else {
@@ -486,6 +496,8 @@ private final class UnaryTaskBox: @unchecked Sendable {
 private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let parser = NDJSONStreamParser()
+    private var toolLineBuffer = Data()
+    private static let toolCallsMarker = Data("\"tool_calls\"".utf8)
     private var continuation: AsyncThrowingStream<OllamaStreamEvent, Error>.Continuation
     private weak var session: URLSession?
     private weak var task: URLSessionDataTask?
@@ -541,6 +553,7 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
             return
         }
         let events = parser.feed(data)
+        let parsedToolCalls = extractToolCallsLocked(fromNewChunk: data)
         lock.unlock()
 
         for event in events {
@@ -549,6 +562,9 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
                 return
             }
             continuation.yield(event)
+        }
+        if !parsedToolCalls.isEmpty {
+            continuation.yield(.toolCalls(parsedToolCalls))
         }
     }
 
@@ -563,6 +579,7 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
         let code = statusCode
         let errData = errorBody
         let trailingEvents = (200...299).contains(code) ? parser.finish() : []
+        let trailingToolCalls = (200...299).contains(code) ? flushTrailingToolCallsLocked() : []
         finished = true
         lock.unlock()
 
@@ -591,7 +608,64 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
             }
             continuation.yield(event)
         }
+        if !trailingToolCalls.isEmpty {
+            continuation.yield(.toolCalls(trailingToolCalls))
+        }
         continuation.finish()
+    }
+
+    private func extractToolCallsLocked(fromNewChunk chunk: Data) -> [OllamaToolCall] {
+        toolLineBuffer.append(chunk)
+        var collected: [OllamaToolCall] = []
+        while let nlRange = toolLineBuffer.range(of: Data([0x0A])) {
+            let lineData = toolLineBuffer.subdata(in: toolLineBuffer.startIndex..<nlRange.lowerBound)
+            toolLineBuffer.removeSubrange(toolLineBuffer.startIndex..<nlRange.upperBound)
+            if lineData.range(of: Self.toolCallsMarker) != nil {
+                collected.append(contentsOf: Self.decodeToolCalls(fromLineData: lineData))
+            }
+        }
+        return collected
+    }
+
+    private func flushTrailingToolCallsLocked() -> [OllamaToolCall] {
+        guard !toolLineBuffer.isEmpty else { return [] }
+        let remaining = toolLineBuffer
+        toolLineBuffer.removeAll()
+        if remaining.range(of: Self.toolCallsMarker) != nil {
+            return Self.decodeToolCalls(fromLineData: remaining)
+        }
+        return []
+    }
+
+    private static func decodeToolCalls(fromLineData data: Data) -> [OllamaToolCall] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let message = root["message"] as? [String: Any],
+              let rawCalls = message["tool_calls"] as? [[String: Any]] else {
+            return []
+        }
+
+        var result: [OllamaToolCall] = []
+        result.reserveCapacity(rawCalls.count)
+        for entry in rawCalls {
+            let callId = entry["id"] as? String
+            guard let fn = entry["function"] as? [String: Any],
+                  let fnName = fn["name"] as? String, !fnName.isEmpty else {
+                continue
+            }
+            let fnIndex = fn["index"] as? Int
+            let argsString: String
+            if let argDict = fn["arguments"] as? [String: Any],
+               let serialized = try? JSONSerialization.data(withJSONObject: argDict, options: [.sortedKeys]),
+               let str = String(data: serialized, encoding: .utf8) {
+                argsString = str
+            } else if let argStr = fn["arguments"] as? String {
+                argsString = argStr
+            } else {
+                argsString = "{}"
+            }
+            result.append(OllamaToolCall(id: callId, index: fnIndex, name: fnName, argumentsJSON: argsString))
+        }
+        return result
     }
 
     private func finishWith(error: Error) {

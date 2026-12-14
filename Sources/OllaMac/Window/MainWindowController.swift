@@ -15,6 +15,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     private let chatController: ChatController
     private let onOpenModels: () -> Void
     private let onOpenSettings: () -> Void
+    private let onNewChat: () -> Void
     private var sidebarActionsContainer: NSView?
     private var sidebarActionsWidthConstraint: NSLayoutConstraint?
 
@@ -24,6 +25,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         settingsStore: OllamaSettingsStore,
         onOpenModels: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
+        onNewChat: @escaping () -> Void,
         onRestartOllama: @escaping () -> Void,
         onFocusSearch: @escaping () -> Void
     ) {
@@ -31,6 +33,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         self.chatController = chatController
         self.onOpenModels = onOpenModels
         self.onOpenSettings = onOpenSettings
+        self.onNewChat = onNewChat
 
         let splitVC = SplitViewController(
             processManager: processManager,
@@ -100,7 +103,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         }
 
         let targetAlpha: CGFloat = isCollapsed ? 0.0 : 1.0
-        let targetWidth: CGFloat = isCollapsed ? 0.0 : 66.0
+        let targetWidth: CGFloat = isCollapsed ? 0.0 : 34.0
 
         if !animated {
             container.isHidden = isCollapsed
@@ -151,39 +154,26 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         switch itemIdentifier {
         case .ollamacSidebarActions:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "Actions"
-            item.paletteLabel = "Actions"
+            item.label = "New Chat"
+            item.paletteLabel = "New Chat"
 
             let container = NSView()
             container.wantsLayer = true
             container.layer?.masksToBounds = true
             container.translatesAutoresizingMaskIntoConstraints = false
 
-            let stack = NSStackView()
-            stack.orientation = .horizontal
-            stack.spacing = 2
-            stack.translatesAutoresizingMaskIntoConstraints = false
-
-            let modelsButton = makeSidebarToolbarButton(
-                symbolName: "square.stack.3d.up",
-                accessibilityLabel: "Manage Models",
-                toolTip: "Manage Models (⇧⌘M)",
-                action: #selector(toolbarModelsClicked(_:))
+            let newChatButton = makeSidebarToolbarButton(
+                symbolName: "square.and.pencil",
+                accessibilityLabel: "New Chat",
+                toolTip: "New Chat (⌘N)",
+                action: #selector(toolbarNewChatClicked(_:))
             )
-            let settingsButton = makeSidebarToolbarButton(
-                symbolName: "gearshape",
-                accessibilityLabel: "Settings",
-                toolTip: "Settings (⌘,)",
-                action: #selector(toolbarSettingsClicked(_:))
-            )
-            stack.addArrangedSubview(modelsButton)
-            stack.addArrangedSubview(settingsButton)
-            container.addSubview(stack)
+            container.addSubview(newChatButton)
 
-            let widthConstraint = container.widthAnchor.constraint(equalToConstant: 66)
+            let widthConstraint = container.widthAnchor.constraint(equalToConstant: 34)
             NSLayoutConstraint.activate([
-                stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                newChatButton.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                newChatButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
                 widthConstraint,
                 container.heightAnchor.constraint(equalToConstant: 28)
             ])
@@ -240,12 +230,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         return btn
     }
 
-    @objc private func toolbarModelsClicked(_ sender: Any?) {
-        onOpenModels()
-    }
-
-    @objc private func toolbarSettingsClicked(_ sender: Any?) {
-        onOpenSettings()
+    @objc private func toolbarNewChatClicked(_ sender: Any?) {
+        onNewChat()
     }
 
     // MARK: - Quick Look Panel Control

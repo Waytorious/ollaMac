@@ -83,10 +83,19 @@ struct SettingsView: View {
                 }
             }
 
-            sectionBox("System Prompt") {
-                Text("Optional instructions prepended to every chat.")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+            sectionBox("System Instructions") {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Optional background instructions applied silently at index 0 of requests (not sent as a user message).")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    if !settingsStore.generation.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Clear") {
+                            settingsStore.generation.systemPrompt = ""
+                        }
+                        .font(.system(size: 11))
+                    }
+                }
                 TextEditor(text: $settingsStore.generation.systemPrompt)
                     .font(.system(size: 12.5))
                     .frame(height: 110)

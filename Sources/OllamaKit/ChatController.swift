@@ -588,42 +588,44 @@ public final class ChatController: ObservableObject {
             let isUser = (msg.role == "user")
             if isUser {
                 lines.append("<div style=\"display: flex; justify-content: flex-end; margin: 10px 0;\">")
-                lines.append("  <div style=\"max-width: 78%; background: linear-gradient(180deg, #3597FF 0%, #007AFF 100%); color: #FFFFFF; padding: 10px 14px; border-radius: 18px 18px 4px 18px; box-shadow: 0 1px 2px rgba(0,0,0,0.08);\">")
+                lines.append("<div style=\"max-width: 78%; background: linear-gradient(180deg, #3597FF 0%, #007AFF 100%); color: #FFFFFF; padding: 10px 14px; border-radius: 18px 18px 4px 18px; box-shadow: 0 1px 2px rgba(0,0,0,0.08);\">")
                 if !msg.replyQuote.isEmpty {
-                    lines.append("    <div style=\"border-left: 2.5px solid rgba(255,255,255,0.85); background: rgba(0,0,0,0.14); border-radius: 8px; padding: 5px 8px; margin-bottom: 6px; font-size: 12px;\">\(Self.escapeHTML(msg.replyQuote))</div>")
+                    lines.append("<div style=\"border-left: 2.5px solid rgba(255,255,255,0.85); background: rgba(0,0,0,0.14); border-radius: 8px; padding: 5px 8px; margin-bottom: 6px; font-size: 12px;\">\(Self.escapeHTML(msg.replyQuote))</div>")
                 }
                 for att in msg.attachments {
-                    lines.append("    <div style=\"font-size: 12px; opacity: 0.9; margin-bottom: 4px;\">📎 \(Self.escapeHTML(att.filename))</div>")
+                    lines.append("<div style=\"font-size: 12px; opacity: 0.9; margin-bottom: 4px;\">📎 \(Self.escapeHTML(att.filename))</div>")
                 }
-                lines.append("")
                 if !msg.content.isEmpty {
+                    lines.append("")
                     lines.append(msg.content)
                     lines.append("")
                 }
-                lines.append("  </div>")
+                lines.append("</div>")
                 lines.append("</div>")
                 lines.append("")
             } else {
                 lines.append("<div style=\"display: flex; justify-content: flex-start; margin: 10px 0;\">")
-                lines.append("  <div style=\"max-width: 82%; background: #E9E9EB; color: #1C1C1E; padding: 10px 14px; border-radius: 18px 18px 18px 4px; box-shadow: 0 1px 2px rgba(0,0,0,0.05);\">")
-                lines.append("    <div style=\"font-size: 11px; font-weight: 600; color: #636366; margin-bottom: 4px;\">\(escapedModel)</div>")
+                lines.append("<div style=\"max-width: 82%; background: #E9E9EB; color: #1C1C1E; padding: 10px 14px; border-radius: 18px 18px 18px 4px; box-shadow: 0 1px 2px rgba(0,0,0,0.05);\">")
+                lines.append("<div style=\"font-size: 11px; font-weight: 600; color: #636366; margin-bottom: 4px;\">\(escapedModel)</div>")
                 if !msg.replyQuote.isEmpty {
-                    lines.append("    <div style=\"border-left: 2.5px solid #007AFF; background: rgba(0,0,0,0.06); border-radius: 8px; padding: 5px 8px; margin-bottom: 6px; font-size: 12px; color: #3A3A3C;\">\(Self.escapeHTML(msg.replyQuote))</div>")
+                    lines.append("<div style=\"border-left: 2.5px solid #007AFF; background: rgba(0,0,0,0.06); border-radius: 8px; padding: 5px 8px; margin-bottom: 6px; font-size: 12px; color: #3A3A3C;\">\(Self.escapeHTML(msg.replyQuote))</div>")
                 }
                 if !msg.thinking.isEmpty {
-                    lines.append("    <details style=\"margin-bottom: 8px; background: rgba(0,0,0,0.045); border-radius: 8px; padding: 6px 10px;\">")
-                    lines.append("      <summary style=\"cursor: pointer; font-size: 12px; font-weight: 600; color: #636366;\">Thought Process</summary>")
+                    let safeThinking = Self.closeUnbalancedCodeFences(in: msg.thinking)
+                    lines.append("<details style=\"margin-bottom: 8px; background: rgba(0,0,0,0.045); border-radius: 8px; padding: 6px 10px;\">")
+                    lines.append("<summary style=\"cursor: pointer; font-size: 12px; font-weight: 600; color: #636366;\">Thought Process</summary>")
                     lines.append("")
-                    lines.append(msg.thinking)
+                    lines.append(safeThinking)
                     lines.append("")
-                    lines.append("    </details>")
+                    lines.append("</details>")
+                    lines.append("")
                 }
-                lines.append("")
                 if !msg.content.isEmpty {
+                    lines.append("")
                     lines.append(msg.content)
                     lines.append("")
                 }
-                lines.append("  </div>")
+                lines.append("</div>")
                 lines.append("</div>")
                 lines.append("")
             }
@@ -750,16 +752,71 @@ public final class ChatController: ObservableObject {
             : "Model: \(conv.modelName) · Created: \(dateStr)"
 
         let items = exportedMessages.map { msg in
-            VisualExportMessageItem(
+            let parsed = Self.stripInlineThinkTags(from: msg.content)
+            let resolvedThinking = msg.thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? parsed.thinking
+                : msg.thinking
+            return VisualExportMessageItem(
                 role: msg.role,
                 modelName: msg.modelName,
-                content: msg.content,
-                thinking: msg.thinking,
+                content: parsed.answer,
+                thinking: resolvedThinking,
                 replyQuote: msg.replyQuote,
                 attachments: byMsg[msg.id] ?? []
             )
         }
         return (conv.title, subtitle, items)
+    }
+
+    public static func stripInlineThinkTags(from raw: String) -> (thinking: String, answer: String) {
+        guard raw.contains("<think>") else {
+            return ("", raw)
+        }
+        var extractedThoughts: [String] = []
+        var answerParts = ""
+        var cursor = raw.startIndex
+
+        while cursor < raw.endIndex {
+            guard let openRange = raw.range(of: "<think>", range: cursor..<raw.endIndex) else {
+                answerParts.append(contentsOf: raw[cursor..<raw.endIndex])
+                break
+            }
+            answerParts.append(contentsOf: raw[cursor..<openRange.lowerBound])
+            let afterOpen = openRange.upperBound
+            if let closeRange = raw.range(of: "</think>", range: afterOpen..<raw.endIndex) {
+                let thought = raw[afterOpen..<closeRange.lowerBound]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !thought.isEmpty {
+                    extractedThoughts.append(thought)
+                }
+                cursor = closeRange.upperBound
+            } else {
+                let thought = raw[afterOpen..<raw.endIndex]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !thought.isEmpty {
+                    extractedThoughts.append(thought)
+                }
+                break
+            }
+        }
+
+        return (
+            extractedThoughts.joined(separator: "\n\n"),
+            answerParts.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    private static func closeUnbalancedCodeFences(in text: String) -> String {
+        var fenceCount = 0
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                fenceCount += 1
+            }
+        }
+        if fenceCount % 2 == 1 {
+            return text + "\n```"
+        }
+        return text
     }
 
     private static func escapeHTML(_ text: String) -> String {
@@ -844,12 +901,13 @@ public final class ChatController: ObservableObject {
         )
 
         let webEnabled = isWebAccessEnabled(for: convId)
+        let activeCap = models.first(where: { $0.name == activeModel })?.capabilities ?? activeCapabilities
 
         let sessionState = StreamingSessionState()
         sessionState.isWaitingForFirstToken = true
         sessionState.messageId = assistantMessage.id
         sessionState.activeModelName = activeModel
-        sessionState.phase = webEnabled && OllamaWebSearch.shouldSearchWeb(for: trimmed)
+        sessionState.phase = (webEnabled && !activeCap.supportsTools && OllamaWebSearch.shouldSearchForNonToolModel(for: trimmed))
             ? .searchingWeb
             : (runningModels.contains(where: { $0.name == activeModel }) ? .generating : .loadingModel)
         sessionState.blocks = []
@@ -920,6 +978,7 @@ public final class ChatController: ObservableObject {
         }
 
         let webEnabled = isWebAccessEnabled(for: convId)
+        let activeCap = models.first(where: { $0.name == activeModel })?.capabilities ?? activeCapabilities
         let lastUserText = messages
             .filter { $0.sequence < target.sequence && $0.role == "user" }
             .last?.content
@@ -938,7 +997,7 @@ public final class ChatController: ObservableObject {
         sessionState.isWaitingForFirstToken = true
         sessionState.messageId = assistantMessage.id
         sessionState.activeModelName = activeModel
-        sessionState.phase = (webEnabled && OllamaWebSearch.shouldSearchWeb(for: lastUserText ?? ""))
+        sessionState.phase = (webEnabled && !activeCap.supportsTools && OllamaWebSearch.shouldSearchForNonToolModel(for: lastUserText ?? ""))
             ? .searchingWeb
             : (runningModels.contains(where: { $0.name == activeModel }) ? .generating : .loadingModel)
         sessionState.blocks = []
@@ -1041,8 +1100,9 @@ public final class ChatController: ObservableObject {
     ) async {
         let genSettings = settingsStore.generation
         let trimmedSystem = genSettings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let modelSupportsThinking = models.first(where: { $0.name == activeModel })?.capabilities.supportsThinking
-            ?? activeCapabilities.supportsThinking
+        let resolvedCaps = models.first(where: { $0.name == activeModel })?.capabilities ?? activeCapabilities
+        let modelSupportsThinking = resolvedCaps.supportsThinking
+        let modelSupportsTools = resolvedCaps.supportsTools
         let thinkParam: Bool?
         switch genSettings.thinking {
         case .auto:
@@ -1072,28 +1132,58 @@ public final class ChatController: ObservableObject {
                 currentAttachments: currentAttachments
             )
 
+            // Keep at most ONE unified system message strictly at index 0 so templates
+            // never mistake trailing instructions or web context for a user prompt.
+            var systemSections: [String] = []
             if !trimmedSystem.isEmpty {
-                historyPayload.insert(OllamaChatMessage(role: "system", content: trimmedSystem), at: 0)
+                systemSections.append(trimmedSystem)
             }
 
-            if !Task.isCancelled,
-               let webQueryText,
-               OllamaWebSearch.shouldSearchWeb(for: webQueryText) {
-                sessionState.phase = .searchingWeb
-                if let webContext = await OllamaWebSearch.gatherContext(
-                    for: webQueryText,
-                    recentUserMessages: Array(recentUsers)
-                ), !Task.isCancelled {
-                    sessionState.webSources = webContext.sources
-                    self.webSourcesByMessageId[assistantMessage.id] = webContext.sources
-                    historyPayload.insert(OllamaChatMessage(role: "system", content: webContext.promptBlock), at: min(1, historyPayload.count))
+            var executedSources: [WebSearchResultItem] = []
+            var seenSourceURLs = Set<String>()
+
+            if !Task.isCancelled, let webQueryText {
+                if modelSupportsTools {
+                    systemSections.append(
+                        """
+                        Web Access Enabled (Today is \(OllamaWebSearch.todayDateString())):
+                        You have access to `web_search` and `fetch_webpage` tools.
+                        Call them only when current events, live facts, URLs, or external lookup are actually needed; otherwise answer directly without calling tools.
+                        When citing tool results, reference sources concisely using [n].
+                        """
+                    )
+                } else if OllamaWebSearch.shouldSearchForNonToolModel(for: webQueryText) {
+                    sessionState.phase = .searchingWeb
+                    if let webContext = await OllamaWebSearch.gatherContext(
+                        for: webQueryText,
+                        recentUserMessages: Array(recentUsers)
+                    ), !Task.isCancelled, !webContext.sources.isEmpty {
+                        for src in webContext.sources {
+                            seenSourceURLs.insert(src.url.lowercased())
+                        }
+                        executedSources = webContext.sources
+                        sessionState.webSources = webContext.sources
+                        self.webSourcesByMessageId[assistantMessage.id] = webContext.sources
+                        systemSections.append(webContext.promptBlock)
+                    }
                 }
+            }
+
+            if !systemSections.isEmpty {
+                historyPayload.insert(
+                    OllamaChatMessage(role: "system", content: systemSections.joined(separator: "\n\n")),
+                    at: 0
+                )
             }
 
             if !Task.isCancelled {
                 let isAlreadyLoaded = self.runningModels.contains(where: { $0.name == activeModel })
                 sessionState.phase = isAlreadyLoaded ? .generating : .loadingModel
             }
+
+            let toolsPayload: [[String: Any]] = (webQueryText != nil && modelSupportsTools)
+                ? OllamaWebSearch.ollamaToolDefinitions
+                : []
 
             let mdParser = IncrementalMarkdownParser()
             var accumulatedContent = ""
@@ -1104,52 +1194,113 @@ public final class ChatController: ObservableObject {
             let publishThrottleNs: UInt64 = 16_000_000 // ~60 Hz smooth real-time rich formatting
             let persistCheckpointNs: UInt64 = 750_000_000
 
+            var conversationMessages = historyPayload
+            let maxToolRounds = toolsPayload.isEmpty ? 1 : 3
+
             if !Task.isCancelled {
                 do {
-                    for try await event in self.client.streamChat(
-                        model: activeModel,
-                        messages: historyPayload,
-                        think: thinkParam,
-                        options: chatOptions,
-                        keepAlive: effectiveKeepAlive.isEmpty ? nil : effectiveKeepAlive
-                    ) {
+                    for round in 0..<maxToolRounds {
                         if Task.isCancelled { break }
-                        if case .chatDelta(let contentDelta, let thinkingDelta, let done, _, _, _) = event {
-                            var receivedDelta = false
-                            if !thinkingDelta.isEmpty {
-                                sessionState.isWaitingForFirstToken = false
-                                sessionState.phase = .generating
-                                accumulatedThinking.append(thinkingDelta)
-                                mdParser.appendThinking(thinkingDelta)
-                                receivedDelta = true
-                            }
-                            if !contentDelta.isEmpty {
-                                sessionState.isWaitingForFirstToken = false
-                                sessionState.phase = .generating
-                                accumulatedContent.append(contentDelta)
-                                mdParser.append(contentDelta)
-                                receivedDelta = true
-                            }
+                        var pendingToolCalls: [OllamaToolCall] = []
+                        var roundContent = ""
 
-                            let nowNs = DispatchTime.now().uptimeNanoseconds
-                            if done || (!didPublishFirstToken && receivedDelta) || (nowNs - lastPublishTime >= publishThrottleNs) {
-                                sessionState.thinking = accumulatedThinking
-                                sessionState.blocks = mdParser.blocks
-                                if receivedDelta {
-                                    didPublishFirstToken = true
+                        for try await event in self.client.streamChat(
+                            model: activeModel,
+                            messages: conversationMessages,
+                            think: thinkParam,
+                            options: chatOptions,
+                            keepAlive: effectiveKeepAlive.isEmpty ? nil : effectiveKeepAlive,
+                            tools: toolsPayload
+                        ) {
+                            if Task.isCancelled { break }
+                            switch event {
+                            case .toolCalls(let calls):
+                                for call in calls {
+                                    if !pendingToolCalls.contains(call) {
+                                        pendingToolCalls.append(call)
+                                    }
                                 }
-                                lastPublishTime = nowNs
-                            }
+                            case .chatDelta(let contentDelta, let thinkingDelta, let done, _, _, _):
+                                var receivedDelta = false
+                                if !thinkingDelta.isEmpty {
+                                    sessionState.isWaitingForFirstToken = false
+                                    sessionState.phase = .generating
+                                    accumulatedThinking.append(thinkingDelta)
+                                    mdParser.appendThinking(thinkingDelta)
+                                    receivedDelta = true
+                                }
+                                if !contentDelta.isEmpty {
+                                    sessionState.isWaitingForFirstToken = false
+                                    sessionState.phase = .generating
+                                    accumulatedContent.append(contentDelta)
+                                    roundContent.append(contentDelta)
+                                    mdParser.append(contentDelta)
+                                    receivedDelta = true
+                                }
 
-                            if !done && (nowNs - lastPersistTime >= persistCheckpointNs) {
-                                try? self.store.updateMessageContent(
-                                    id: assistantMessage.id,
-                                    content: accumulatedContent,
-                                    thinking: accumulatedThinking,
-                                    updatedAt: Self.nowMs()
-                                )
-                                lastPersistTime = nowNs
+                                let nowNs = DispatchTime.now().uptimeNanoseconds
+                                if done || (!didPublishFirstToken && receivedDelta) || (nowNs - lastPublishTime >= publishThrottleNs) {
+                                    sessionState.thinking = accumulatedThinking
+                                    sessionState.blocks = mdParser.blocks
+                                    if receivedDelta {
+                                        didPublishFirstToken = true
+                                    }
+                                    lastPublishTime = nowNs
+                                }
+
+                                if !done && (nowNs - lastPersistTime >= persistCheckpointNs) {
+                                    try? self.store.updateMessageContent(
+                                        id: assistantMessage.id,
+                                        content: accumulatedContent,
+                                        thinking: accumulatedThinking,
+                                        updatedAt: Self.nowMs()
+                                    )
+                                    lastPersistTime = nowNs
+                                }
+                            default:
+                                break
                             }
+                        }
+
+                        if Task.isCancelled || pendingToolCalls.isEmpty || round + 1 >= maxToolRounds {
+                            break
+                        }
+
+                        sessionState.isWaitingForFirstToken = false
+                        sessionState.phase = .searchingWeb
+
+                        conversationMessages.append(
+                            OllamaChatMessage(
+                                role: "assistant",
+                                content: roundContent,
+                                toolCalls: pendingToolCalls
+                            )
+                        )
+
+                        for call in pendingToolCalls {
+                            if Task.isCancelled { break }
+                            let (toolOutput, newSources) = await OllamaWebSearch.executeToolCall(call)
+                            if Task.isCancelled { break }
+
+                            for src in newSources {
+                                let key = src.url.lowercased()
+                                if seenSourceURLs.contains(key) { continue }
+                                seenSourceURLs.insert(key)
+                                executedSources.append(src)
+                            }
+                            conversationMessages.append(
+                                OllamaChatMessage(role: "tool", content: toolOutput, toolName: call.name)
+                            )
+                        }
+
+                        if !executedSources.isEmpty {
+                            let cappedSources = Array(executedSources.prefix(6))
+                            executedSources = cappedSources
+                            sessionState.webSources = cappedSources
+                            self.webSourcesByMessageId[assistantMessage.id] = cappedSources
+                        }
+                        if !Task.isCancelled {
+                            sessionState.phase = .generating
                         }
                     }
                 } catch {
@@ -1161,6 +1312,14 @@ public final class ChatController: ObservableObject {
                         }
                     }
                 }
+            }
+
+            if executedSources.isEmpty {
+                sessionState.webSources = []
+                self.webSourcesByMessageId.removeValue(forKey: assistantMessage.id)
+            } else if let encoded = try? JSONEncoder().encode(executedSources),
+                      let jsonStr = String(data: encoded, encoding: .utf8) {
+                try? self.store.updateMessageWebSources(id: assistantMessage.id, webSourcesJSON: jsonStr)
             }
 
             mdParser.finish()
@@ -1250,7 +1409,19 @@ public final class ChatController: ObservableObject {
 
     private func loadMessagesAndAttachments(for conversationId: String) {
         do {
-            self.messages = try store.listMessages(conversationId: conversationId)
+            let loaded = try store.listMessages(conversationId: conversationId)
+            self.messages = loaded
+            let decoder = JSONDecoder()
+            for msg in loaded {
+                if !msg.webSourcesJSON.isEmpty,
+                   let data = msg.webSourcesJSON.data(using: .utf8),
+                   let decoded = try? decoder.decode([WebSearchResultItem].self, from: data),
+                   !decoded.isEmpty {
+                    self.webSourcesByMessageId[msg.id] = decoded
+                } else if streamingStates[conversationId]?.messageId != msg.id {
+                    self.webSourcesByMessageId.removeValue(forKey: msg.id)
+                }
+            }
             let list = try store.listAttachments(conversationId: conversationId)
             var grouped: [String: [AttachmentRecord]] = [:]
             for item in list {
@@ -1322,6 +1493,11 @@ public final class ChatController: ObservableObject {
             }
 
             let attachedRecords = groupedAttachments[msg.id] ?? []
+            if msg.role == "assistant",
+               formattedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               attachedRecords.isEmpty {
+                continue
+            }
             if attachedRecords.isEmpty {
                 result.append(OllamaChatMessage(role: msg.role, content: formattedText))
                 continue
