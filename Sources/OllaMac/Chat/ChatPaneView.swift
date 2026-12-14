@@ -14,9 +14,19 @@ struct ChatPaneView: View {
     @State private var attachmentNotice: String?
     @State private var replyTarget: ReplyTarget?
     @State private var editingMessage: MessageRecord?
-    @State private var pendingDroppedURLs: [URL] = []
+    @State private var pendingDroppedItems: [DroppedChatItem] = []
     @State private var isDropTargeted: Bool = false
     @State private var highlightedMessageId: String?
+    @State private var isPinnedToBottom: Bool = true
+    @State private var visibleMessageLimit: Int = 80
+    @State private var manualScrollToBottomToken: Int = 0
+    @State private var loadedReplyConvId: String? = nil
+
+    private static let acceptedDropTypes: [UTType] = [
+        .fileURL, .image, .png, .jpeg, .tiff, .gif,
+        .pdf, .movie, .mpeg4Movie, .quickTimeMovie,
+        .url, .plainText, .utf8PlainText, .text, .data, .item
+    ]
 
     var body: some View {
         ZStack {
@@ -39,18 +49,25 @@ struct ChatPaneView: View {
                         chatController: chatController,
                         replyTarget: $replyTarget,
                         editingMessage: $editingMessage,
-                        pendingDroppedURLs: $pendingDroppedURLs,
+                        pendingDroppedItems: $pendingDroppedItems,
                         onNotice: { notice in
                             attachmentNotice = notice
                         },
                         onSendMessage: { text, attachments in
                             let reply = replyTarget
                             replyTarget = nil
+                            if let convId = chatController.selectedConversationId {
+                                chatController.setReplyTarget(nil, for: convId)
+                            }
+                            isPinnedToBottom = true
+                            manualScrollToBottomToken &+= 1
                             Task { @MainActor in
                                 await chatController.sendMessage(text: text, attachments: attachments, replyTo: reply)
                             }
                         },
                         onSubmitEdit: { editTarget, updatedText in
+                            isPinnedToBottom = true
+                            manualScrollToBottomToken &+= 1
                             Task { @MainActor in
                                 await chatController.editAndResend(userMessageId: editTarget.id, newText: updatedText)
                             }
@@ -67,13 +84,32 @@ struct ChatPaneView: View {
                 )
             }
         }
-        .onChange(of: chatController.selectedConversationId) { _ in
-            replyTarget = nil
-            editingMessage = nil
+        .onAppear {
+            syncReplyTarget(to: chatController.selectedConversationId)
         }
-        .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
+        .onChange(of: chatController.selectedConversationId) { newId in
+            syncReplyTarget(to: newId)
+            editingMessage = nil
+            visibleMessageLimit = 80
+            isPinnedToBottom = true
+        }
+        .onChange(of: replyTarget) { newReply in
+            if let convId = chatController.selectedConversationId {
+                chatController.setReplyTarget(newReply, for: convId)
+            }
+        }
+        .onDrop(of: Self.acceptedDropTypes, isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
+    }
+
+    private func syncReplyTarget(to newId: String?) {
+        guard loadedReplyConvId != newId else { return }
+        if let oldId = loadedReplyConvId {
+            chatController.setReplyTarget(replyTarget, for: oldId)
+        }
+        loadedReplyConvId = newId
+        replyTarget = chatController.replyTarget(for: newId)
     }
 
     private var shouldShowComposer: Bool {
@@ -191,104 +227,184 @@ struct ChatPaneView: View {
         GeometryReader { geo in
             let rawWidth = min(580, max(240, geo.size.width - 150))
             let maxBubbleWidth = floor(rawWidth / 8.0) * 8.0
-            let lastAssistantId = chatController.messages.last(where: { $0.role == "assistant" })?.id
+            let allMessages = chatController.messages
+            let hiddenCount = max(0, allMessages.count - visibleMessageLimit)
+            let visibleMessages = hiddenCount > 0 ? Array(allMessages.suffix(visibleMessageLimit)) : allMessages
+            let lastAssistantId = allMessages.last(where: { $0.role == "assistant" })?.id
             let activeConvId = chatController.selectedConversationId
             let activeStreamingState = chatController.streamingState(for: activeConvId)
             let isCurrentChatGenerating = chatController.isGenerating(conversationId: activeConvId)
             let activeStreamingId = activeStreamingState.messageId
+            let hideThinkingByDefault = settingsStore.generation.hideThinkingByDefault
 
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(chatController.messages.enumerated()), id: \.element.id) { index, msg in
-                            if shouldShowTimestampDivider(at: index) {
-                                Text(Self.messageTimestampString(msg.createdAt))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .padding(.vertical, 8)
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if hiddenCount > 0 {
+                                HStack {
+                                    Spacer()
+                                    Button("Show Earlier Messages (\(hiddenCount))") {
+                                        visibleMessageLimit += 60
+                                    }
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .padding(.vertical, 6)
+                                    Spacer()
+                                }
                             }
 
-                            let isLastInGroup = isLastMessageInConsecutiveGroup(at: index)
-                            let isStreamingMsg = (msg.id == activeStreamingId)
-                            let refMsg = msg.replyToMessageId.isEmpty
-                                ? nil
-                                : chatController.messages.first(where: { $0.id == msg.replyToMessageId })
+                            ForEach(Array(visibleMessages.enumerated()), id: \.element.id) { index, msg in
+                                if shouldShowTimestampDivider(in: visibleMessages, at: index) {
+                                    Text(Self.messageTimestampString(msg.createdAt))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .center)
+                                        .padding(.vertical, 8)
+                                }
 
-                            MessageBubbleView(
-                                message: msg,
-                                attachments: chatController.attachmentsByMessageId[msg.id] ?? [],
-                                showTail: isLastInGroup,
-                                isStreaming: isStreamingMsg,
-                                streamingState: activeStreamingState,
-                                maxContentWidth: maxBubbleWidth,
-                                referencedMessage: refMsg,
-                                isHighlighted: highlightedMessageId == msg.id,
-                                isLastAssistantMessage: msg.id == lastAssistantId,
-                                onReply: { quoted in
-                                    editingMessage = nil
-                                    replyTarget = ReplyTarget.make(from: msg, quotedText: quoted)
-                                    DispatchQueue.main.async {
-                                        NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
-                                    }
-                                },
-                                onJumpToMessage: { targetId in
-                                    withAnimation(.easeInOut(duration: 0.25)) {
-                                        proxy.scrollTo(targetId, anchor: .center)
-                                    }
-                                    highlightedMessageId = targetId
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                                        if highlightedMessageId == targetId {
-                                            highlightedMessageId = nil
-                                        }
-                                    }
-                                },
-                                onQuickLookAttachments: { atts, clickedIdx in
-                                    let urls = atts.map { URL(fileURLWithPath: $0.storagePath) }
-                                    QuickLookPreviewManager.shared.present(urls: urls, initialIndex: clickedIdx)
-                                },
-                                onRegenerate: msg.role == "assistant" && !isCurrentChatGenerating
-                                    ? {
-                                        Task { @MainActor in
-                                            await chatController.regenerateResponse(forAssistantMessageId: msg.id)
-                                        }
-                                    }
-                                    : nil,
-                                onEditAndResend: msg.role == "user" && !isCurrentChatGenerating
-                                    ? {
-                                        replyTarget = nil
-                                        editingMessage = msg
+                                let isLastInGroup = isLastMessageInConsecutiveGroup(in: visibleMessages, at: index)
+                                let isStreamingMsg = (msg.id == activeStreamingId)
+                                let refMsg = msg.replyToMessageId.isEmpty
+                                    ? nil
+                                    : allMessages.first(where: { $0.id == msg.replyToMessageId })
+                                let indexFromBottom = max(0, visibleMessages.count - 1 - index)
+                                let msgSources = isStreamingMsg
+                                    ? activeStreamingState.webSources
+                                    : (chatController.webSourcesByMessageId[msg.id] ?? [])
+
+                                MessageBubbleView(
+                                    message: msg,
+                                    attachments: chatController.attachmentsByMessageId[msg.id] ?? [],
+                                    webSources: msgSources,
+                                    showTail: isLastInGroup,
+                                    isStreaming: isStreamingMsg,
+                                    streamingState: activeStreamingState,
+                                    hideThinkingByDefault: hideThinkingByDefault,
+                                    outgoingGradientDepth: indexFromBottom,
+                                    maxContentWidth: maxBubbleWidth,
+                                    referencedMessage: refMsg,
+                                    isHighlighted: highlightedMessageId == msg.id,
+                                    isLastAssistantMessage: msg.id == lastAssistantId,
+                                    onReply: { quoted in
+                                        editingMessage = nil
+                                        replyTarget = ReplyTarget.make(from: msg, quotedText: quoted)
                                         DispatchQueue.main.async {
                                             NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
                                         }
+                                    },
+                                    onJumpToMessage: { targetId in
+                                        isPinnedToBottom = false
+                                        if !visibleMessages.contains(where: { $0.id == targetId }) {
+                                            visibleMessageLimit = allMessages.count
+                                        }
+                                        DispatchQueue.main.async {
+                                            withAnimation(.easeInOut(duration: 0.25)) {
+                                                proxy.scrollTo(targetId, anchor: .center)
+                                            }
+                                        }
+                                        highlightedMessageId = targetId
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                                            if highlightedMessageId == targetId {
+                                                highlightedMessageId = nil
+                                            }
+                                        }
+                                    },
+                                    onQuickLookAttachments: { atts, clickedIdx in
+                                        let urls = atts.map { URL(fileURLWithPath: $0.storagePath) }
+                                        QuickLookPreviewManager.shared.present(urls: urls, initialIndex: clickedIdx)
+                                    },
+                                    onRegenerate: msg.role == "assistant" && !isCurrentChatGenerating
+                                        ? {
+                                            isPinnedToBottom = true
+                                            Task { @MainActor in
+                                                await chatController.regenerateResponse(forAssistantMessageId: msg.id)
+                                            }
+                                        }
+                                        : nil,
+                                    onEditAndResend: msg.role == "user" && !isCurrentChatGenerating
+                                        ? {
+                                            replyTarget = nil
+                                            editingMessage = msg
+                                            DispatchQueue.main.async {
+                                                NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
+                                            }
+                                        }
+                                        : nil,
+                                    onDelete: {
+                                        chatController.deleteMessage(id: msg.id)
                                     }
-                                    : nil,
-                                onDelete: {
-                                    chatController.deleteMessage(id: msg.id)
+                                )
+                                .id(msg.id)
+                            }
+
+                            StreamingAutoScrollAnchor(
+                                streamingState: activeStreamingState,
+                                isPinnedToBottom: isPinnedToBottom
+                            ) {
+                                if isPinnedToBottom {
+                                    proxy.scrollTo("transcript-bottom", anchor: .bottom)
                                 }
-                            )
-                            .id(msg.id)
-                        }
+                            }
+                            .id("scroll-anchor-\(activeConvId ?? "none")")
+                            .frame(height: 1)
 
-                        StreamingAutoScrollAnchor(streamingState: activeStreamingState) {
-                            proxy.scrollTo("transcript-bottom", anchor: .bottom)
+                            Color.clear
+                                .frame(height: 8)
+                                .id("transcript-bottom")
                         }
-                        .id("scroll-anchor-\(activeConvId ?? "none")")
-                        .frame(height: 1)
-
-                        Color.clear
-                            .frame(height: 8)
-                            .id("transcript-bottom")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 12)
+                        .padding(.bottom, 6)
+                        .background(
+                            TranscriptScrollObserver(isPinnedToBottom: $isPinnedToBottom)
+                        )
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 12)
-                    .padding(.bottom, 6)
-                }
-                .onChange(of: chatController.messages.count) { _ in
-                    scrollToBottom(proxy: proxy, animated: true)
-                }
-                .onChange(of: chatController.selectedConversationId) { _ in
-                    scrollToBottom(proxy: proxy, animated: false)
+                    .onChange(of: chatController.messages.count) { _ in
+                        if isPinnedToBottom {
+                            scrollToBottom(proxy: proxy, animated: true)
+                        }
+                    }
+                    .onChange(of: chatController.selectedConversationId) { _ in
+                        isPinnedToBottom = true
+                        DispatchQueue.main.async {
+                            scrollToBottom(proxy: proxy, animated: false)
+                        }
+                    }
+                    .onChange(of: manualScrollToBottomToken) { _ in
+                        isPinnedToBottom = true
+                        scrollToBottom(proxy: proxy, animated: true)
+                    }
+
+                    if !isPinnedToBottom && isCurrentChatGenerating {
+                        Button(action: {
+                            isPinnedToBottom = true
+                            scrollToBottom(proxy: proxy, animated: true)
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("Latest")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundColor(Color(NSColor.labelColor))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(Color(NSColor.windowBackgroundColor).opacity(0.95))
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(AppTheme.hairline.opacity(0.6), lineWidth: 0.75)
+                            )
+                            .shadow(color: Color.black.opacity(0.16), radius: 5, x: 0, y: 2)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                        .padding(.trailing, 18)
+                        .padding(.bottom, 12)
+                        .help("Scroll to latest response")
+                    }
                 }
             }
         }
@@ -296,7 +412,7 @@ struct ChatPaneView: View {
 
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
         if animated {
-            withAnimation(.easeOut(duration: 0.2)) {
+            withAnimation(.easeOut(duration: 0.18)) {
                 proxy.scrollTo("transcript-bottom", anchor: .bottom)
             }
         } else {
@@ -304,37 +420,179 @@ struct ChatPaneView: View {
         }
     }
 
-    private func shouldShowTimestampDivider(at index: Int) -> Bool {
+    private func shouldShowTimestampDivider(in list: [MessageRecord], at index: Int) -> Bool {
         if index == 0 { return true }
-        let prev = chatController.messages[index - 1].createdAt
-        let curr = chatController.messages[index].createdAt
+        let prev = list[index - 1].createdAt
+        let curr = list[index].createdAt
         return (curr - prev) > 15 * 60 * 1000
     }
 
-    private func isLastMessageInConsecutiveGroup(at index: Int) -> Bool {
-        let msgs = chatController.messages
-        if index + 1 >= msgs.count {
+    private func isLastMessageInConsecutiveGroup(in list: [MessageRecord], at index: Int) -> Bool {
+        if index + 1 >= list.count {
             return true
         }
-        return msgs[index + 1].role != msgs[index].role
+        return list[index + 1].role != list[index].role
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
         guard chatController.selectedConversationId != nil else { return false }
         var accepted = false
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            accepted = true
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let data = item as? Data,
-                      let url = URL(dataRepresentation: data, relativeTo: nil) else {
-                    return
-                }
-                DispatchQueue.main.async {
-                    pendingDroppedURLs.append(url)
-                }
+        for provider in providers {
+            if enqueueDroppedProvider(provider) {
+                accepted = true
             }
         }
         return accepted
+    }
+
+    private func enqueueDroppedProvider(_ provider: NSItemProvider) -> Bool {
+        // 1. Direct file URL (Finder, Desktop, Dock, Xcode, Notes file attachments, etc.)
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                var resolvedURL: URL?
+                if let url = item as? URL {
+                    resolvedURL = url
+                } else if let data = item as? Data {
+                    resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let str = item as? String {
+                    resolvedURL = URL(string: str)
+                }
+                guard let resolvedURL else { return }
+                DispatchQueue.main.async {
+                    pendingDroppedItems.append(.fileURL(resolvedURL, deleteTempOnFinish: false))
+                }
+            }
+            return true
+        }
+
+        // 2. Promised file representation for media/documents from Photos, Preview, Safari, Mail, etc.
+        let filePromiseTypes: [(UTType, String)] = [
+            (.image, "png"),
+            (.pdf, "pdf"),
+            (.movie, "mov"),
+            (.mpeg4Movie, "mp4"),
+            (.quickTimeMovie, "mov")
+        ]
+        for (utType, fallbackExt) in filePromiseTypes where provider.hasItemConformingToTypeIdentifier(utType.identifier) {
+            if utType == .image {
+                provider.loadFileRepresentation(forTypeIdentifier: utType.identifier) { promisedURL, _ in
+                    if let promisedURL, let tempCopy = copyPromisedFileToTemp(promisedURL, fallbackName: provider.suggestedName, fallbackExt: fallbackExt) {
+                        DispatchQueue.main.async {
+                            pendingDroppedItems.append(.fileURL(tempCopy, deleteTempOnFinish: true))
+                        }
+                        return
+                    }
+                    // Fallback to in-memory image data if app only vends raw TIFF/PNG bytes (e.g. Safari/Chrome image drag)
+                    provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                        guard let data, !data.isEmpty else {
+                            DispatchQueue.main.async {
+                                pendingDroppedItems.append(.unsupportedNotice("Could not read dropped image from source app."))
+                            }
+                            return
+                        }
+                        let name = (provider.suggestedName?.isEmpty == false ? provider.suggestedName! : "DroppedImage") + ".png"
+                        DispatchQueue.main.async {
+                            pendingDroppedItems.append(.imageData(data, filename: name))
+                        }
+                    }
+                }
+                return true
+            }
+
+            provider.loadFileRepresentation(forTypeIdentifier: utType.identifier) { promisedURL, _ in
+                if let promisedURL, let tempCopy = copyPromisedFileToTemp(promisedURL, fallbackName: provider.suggestedName, fallbackExt: fallbackExt) {
+                    DispatchQueue.main.async {
+                        pendingDroppedItems.append(.fileURL(tempCopy, deleteTempOnFinish: true))
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        pendingDroppedItems.append(.unsupportedNotice("Could not import dropped item from source app."))
+                    }
+                }
+            }
+            return true
+        }
+
+        // 3. Web URL or dragged link (e.g. image URL or webpage link from Safari/Chrome)
+        if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
+                var resolvedURL: URL?
+                if let url = item as? URL {
+                    resolvedURL = url
+                } else if let data = item as? Data {
+                    resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                }
+                guard let resolvedURL else { return }
+                if resolvedURL.isFileURL {
+                    DispatchQueue.main.async {
+                        pendingDroppedItems.append(.fileURL(resolvedURL, deleteTempOnFinish: false))
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        pendingDroppedItems.append(.textSnippet(resolvedURL.absoluteString))
+                    }
+                }
+            }
+            return true
+        }
+
+        // 4. Plain text snippet dropped from any app
+        if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier) {
+            let textTypeId = provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+                ? UTType.utf8PlainText.identifier
+                : UTType.plainText.identifier
+            provider.loadDataRepresentation(forTypeIdentifier: textTypeId) { data, _ in
+                if let data, let str = String(data: data, encoding: .utf8), !str.isEmpty {
+                    DispatchQueue.main.async {
+                        pendingDroppedItems.append(.textSnippet(str))
+                    }
+                }
+            }
+            return true
+        }
+
+        // 5. Generic file representation fallback (so unsupported files report clear notice!)
+        let genericType = provider.registeredTypeIdentifiers.first ?? UTType.item.identifier
+        provider.loadFileRepresentation(forTypeIdentifier: genericType) { promisedURL, _ in
+            if let promisedURL, let tempCopy = copyPromisedFileToTemp(promisedURL, fallbackName: provider.suggestedName, fallbackExt: "bin") {
+                DispatchQueue.main.async {
+                    pendingDroppedItems.append(.fileURL(tempCopy, deleteTempOnFinish: true))
+                }
+            } else {
+                let label = provider.suggestedName ?? "Dropped item"
+                DispatchQueue.main.async {
+                    pendingDroppedItems.append(.unsupportedNotice("\(label) cannot be attached (unsupported format)."))
+                }
+            }
+        }
+        return true
+    }
+
+    private func copyPromisedFileToTemp(_ sourceURL: URL, fallbackName: String?, fallbackExt: String) -> URL? {
+        let fm = FileManager.default
+        let stagingDir = fm.temporaryDirectory.appendingPathComponent("OllaMacDrops", isDirectory: true)
+        try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        let ext = sourceURL.pathExtension.isEmpty ? fallbackExt : sourceURL.pathExtension
+        let baseName: String
+        if !sourceURL.deletingPathExtension().lastPathComponent.isEmpty {
+            baseName = sourceURL.deletingPathExtension().lastPathComponent
+        } else if let fallbackName, !fallbackName.isEmpty {
+            baseName = fallbackName
+        } else {
+            baseName = "DroppedFile"
+        }
+        let dest = stagingDir.appendingPathComponent("\(UUID().uuidString)_\(baseName).\(ext)")
+        do {
+            if fm.fileExists(atPath: dest.path) {
+                try fm.removeItem(at: dest)
+            }
+            try fm.copyItem(at: sourceURL, to: dest)
+            return dest
+        } catch {
+            return nil
+        }
     }
 
     private static func messageTimestampString(_ epochMs: Int64) -> String {
@@ -425,6 +683,7 @@ private struct ZeroModelsWelcomeView: View {
 
 private struct StreamingAutoScrollAnchor: View {
     @ObservedObject var streamingState: StreamingSessionState
+    let isPinnedToBottom: Bool
     let onScrollTick: () -> Void
 
     @State private var lastScrollTimeNs: UInt64 = 0
@@ -432,12 +691,200 @@ private struct StreamingAutoScrollAnchor: View {
     var body: some View {
         Color.clear
             .onChange(of: streamingState.blocks.last?.version) { _ in
+                guard isPinnedToBottom else { return }
                 let now = DispatchTime.now().uptimeNanoseconds
-                if now &- lastScrollTimeNs >= 45_000_000 {
+                if now &- lastScrollTimeNs >= 55_000_000 {
                     lastScrollTimeNs = now
                     onScrollTick()
                 }
             }
+    }
+}
+
+private struct ScrollEventBox: @unchecked Sendable {
+    let event: NSEvent
+}
+
+private struct TranscriptScrollObserver: NSViewRepresentable {
+    @Binding var isPinnedToBottom: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isPinnedToBottom: $isPinnedToBottom)
+    }
+
+    func makeNSView(context: Context) -> ScrollObserverNSView {
+        let view = ScrollObserverNSView()
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: ScrollObserverNSView, context: Context) {
+        context.coordinator.currentPinned = isPinnedToBottom
+        context.coordinator.onPinChanged = { newVal in
+            if isPinnedToBottom != newVal {
+                isPinnedToBottom = newVal
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var currentPinned: Bool
+        var onPinChanged: ((Bool) -> Void)?
+        weak var observedScrollView: NSScrollView?
+        private var boundsObserver: NSObjectProtocol?
+        private var liveScrollObserver: NSObjectProtocol?
+        private var wheelMonitor: Any?
+
+        init(isPinnedToBottom: Binding<Bool>) {
+            self.currentPinned = isPinnedToBottom.wrappedValue
+            self.onPinChanged = { newVal in
+                if isPinnedToBottom.wrappedValue != newVal {
+                    isPinnedToBottom.wrappedValue = newVal
+                }
+            }
+        }
+
+        func attach(to view: NSView) {
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view else { return }
+                guard let scrollView = Self.findEnclosingScrollView(from: view) else { return }
+                if self.observedScrollView === scrollView { return }
+                self.detachCurrent()
+                self.observedScrollView = scrollView
+                scrollView.contentView.postsBoundsChangedNotifications = true
+
+                self.boundsObserver = NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification,
+                    object: scrollView.contentView,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.checkBottomStateFromScroll()
+                    }
+                }
+
+                self.liveScrollObserver = NotificationCenter.default.addObserver(
+                    forName: NSScrollView.willStartLiveScrollNotification,
+                    object: scrollView,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.checkBottomStateFromScroll()
+                    }
+                }
+
+                self.wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self, weak scrollView] event in
+                    guard Thread.isMainThread, let self, let scrollView else { return event }
+                    let box = ScrollEventBox(event: event)
+                    MainActor.assumeIsolated {
+                        self.handleWheelEvent(box.event, in: scrollView)
+                    }
+                    return event
+                }
+            }
+        }
+
+        func detachCurrent() {
+            if let boundsObserver {
+                NotificationCenter.default.removeObserver(boundsObserver)
+                self.boundsObserver = nil
+            }
+            if let liveScrollObserver {
+                NotificationCenter.default.removeObserver(liveScrollObserver)
+                self.liveScrollObserver = nil
+            }
+            if let wheelMonitor {
+                NSEvent.removeMonitor(wheelMonitor)
+                self.wheelMonitor = nil
+            }
+            observedScrollView = nil
+        }
+
+        private func setPinned(_ value: Bool) {
+            guard currentPinned != value else { return }
+            currentPinned = value
+            onPinChanged?(value)
+        }
+
+        private func handleWheelEvent(_ event: NSEvent, in scrollView: NSScrollView) {
+            guard event.window === scrollView.window,
+                  abs(event.scrollingDeltaY) > 1.2,
+                  abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) else {
+                return
+            }
+            let localPt = scrollView.convert(event.locationInWindow, from: nil)
+            guard scrollView.bounds.contains(localPt) else { return }
+
+            // Positive scrollingDeltaY always scrolls upward toward earlier messages regardless of Natural Scrolling.
+            if event.scrollingDeltaY > 1.5, currentPinned {
+                setPinned(false)
+            }
+        }
+
+        private func checkBottomStateFromScroll() {
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else {
+                return
+            }
+            let clipBounds = scrollView.contentView.bounds
+            let docBounds = docView.bounds
+            guard docBounds.height > clipBounds.height + 8 else {
+                if !currentPinned {
+                    setPinned(true)
+                }
+                return
+            }
+            let distanceFromBottom: CGFloat
+            if docView.isFlipped {
+                distanceFromBottom = docBounds.maxY - clipBounds.maxY
+            } else {
+                distanceFromBottom = clipBounds.minY - docBounds.minY
+            }
+
+            if distanceFromBottom <= 16 {
+                if !currentPinned {
+                    setPinned(true)
+                }
+            } else if distanceFromBottom > 48 && scrollView.inLiveGesture {
+                if currentPinned {
+                    setPinned(false)
+                }
+            }
+        }
+
+        private static func findEnclosingScrollView(from view: NSView) -> NSScrollView? {
+            var current = view.superview
+            while let v = current {
+                if let sv = v as? NSScrollView {
+                    return sv
+                }
+                current = v.superview
+            }
+            return nil
+        }
+    }
+
+    final class ScrollObserverNSView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                coordinator?.attach(to: self)
+            } else {
+                coordinator?.detachCurrent()
+            }
+        }
+    }
+}
+
+private extension NSScrollView {
+    var inLiveGesture: Bool {
+        if let event = NSApp.currentEvent {
+            return event.type == .scrollWheel || event.type == .leftMouseDragged
+        }
+        return false
     }
 }
 

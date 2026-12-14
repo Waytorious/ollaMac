@@ -128,6 +128,8 @@ struct SettingsTests {
         store.appearance = .dark
         store.generation.contextLength = 16384
         store.generation.temperature = 0.35
+        store.generation.hideThinkingByDefault = true
+        store.generation.webAccessDefaultEnabled = true
         store.server.flashAttention = true
         store.server.kvCacheType = .q4_0
         store.defaultModelName = "qwen2.5:7b"
@@ -136,9 +138,18 @@ struct SettingsTests {
         #expect(reloaded.appearance == .dark)
         #expect(reloaded.generation.contextLength == 16384)
         #expect(reloaded.generation.temperature == 0.35)
+        #expect(reloaded.generation.hideThinkingByDefault == true)
+        #expect(reloaded.generation.webAccessDefaultEnabled == true)
         #expect(reloaded.server.flashAttention == true)
         #expect(reloaded.server.kvCacheType == .q4_0)
         #expect(reloaded.defaultModelName == "qwen2.5:7b")
+
+        var presetServer = OllamaServerSettings()
+        presetServer.applyLowMemoryPreset()
+        #expect(presetServer.flashAttention == true)
+        #expect(presetServer.kvCacheType == .q8_0)
+        #expect(presetServer.maxLoadedModels == 1)
+        #expect(presetServer.defaultKeepAlive == "15m")
 
         reloaded.resetAllToDefaults()
         #expect(reloaded.appearance == .system)

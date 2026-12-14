@@ -47,13 +47,14 @@ final class AttachmentMediaHelper: @unchecked Sendable {
     private let videoThumbnailCache = NSCache<NSString, NSImage>()
     private let imageThumbnailCache = NSCache<NSString, NSImage>()
 
-    func cachedImageThumbnail(for path: String) -> NSImage? {
-        imageThumbnailCache.object(forKey: path as NSString)
+    func cachedImageThumbnail(for path: String, maxPixelSize: Int = 1200) -> NSImage? {
+        imageThumbnailCache.object(forKey: "\(path)#\(maxPixelSize)" as NSString)
     }
 
     @MainActor
-    func loadImageThumbnail(path: String, maxPixelSize: Int = 520) async -> NSImage? {
-        if let cached = imageThumbnailCache.object(forKey: path as NSString) {
+    func loadImageThumbnail(path: String, maxPixelSize: Int = 1200) async -> NSImage? {
+        let cacheKey = "\(path)#\(maxPixelSize)" as NSString
+        if let cached = imageThumbnailCache.object(forKey: cacheKey) {
             return cached
         }
         guard FileManager.default.fileExists(atPath: path) else { return nil }
@@ -61,6 +62,19 @@ final class AttachmentMediaHelper: @unchecked Sendable {
 
         let cgImage: CGImage? = await Task.detached(priority: .utility) {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let pixelW = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            let pixelH = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+            let maxSourceDim = max(pixelW, pixelH)
+            let orientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
+
+            // For normal-sized chat images with standard orientation, decode original crisp pixels directly.
+            if orientation == 1 && maxSourceDim > 0 && maxSourceDim <= maxPixelSize {
+                if let direct = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
+                    return direct
+                }
+            }
+
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
@@ -68,11 +82,12 @@ final class AttachmentMediaHelper: @unchecked Sendable {
                 kCGImageSourceShouldCacheImmediately: true
             ]
             return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
         }.value
 
         guard let cgImage else { return nil }
         let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        imageThumbnailCache.setObject(nsImage, forKey: path as NSString)
+        imageThumbnailCache.setObject(nsImage, forKey: cacheKey)
         return nsImage
     }
 

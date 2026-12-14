@@ -229,7 +229,7 @@ enum InlineRichTextBuilder {
         }
     }
 
-    private static func extractBulletItems(from text: String) -> [String] {
+    static func extractBulletItems(from text: String) -> [String] {
         text
             .split(separator: "\n", omittingEmptySubsequences: true)
             .map { line in
@@ -241,7 +241,7 @@ enum InlineRichTextBuilder {
             }
     }
 
-    private static func extractOrderedItems(from text: String) -> [(prefix: String, body: String)] {
+    static func extractOrderedItems(from text: String) -> [(prefix: String, body: String)] {
         text
             .split(separator: "\n", omittingEmptySubsequences: true)
             .map { line in
@@ -253,6 +253,75 @@ enum InlineRichTextBuilder {
                 }
                 return ("•", trimmed)
             }
+    }
+
+    static func buildSwiftUIText(
+        _ input: String,
+        size: CGFloat,
+        isBold: Bool = false,
+        isItalic: Bool = false,
+        color: NSColor = .labelColor,
+        codeColor: NSColor = .labelColor
+    ) -> Text {
+        let attributed = build(
+            input,
+            size: size,
+            isBold: isBold,
+            isItalic: isItalic,
+            color: color,
+            codeColor: codeColor
+        )
+        return swiftUIText(from: attributed, fallbackSize: size)
+    }
+
+    private static func swiftUIText(from attributed: NSAttributedString, fallbackSize: CGFloat) -> Text {
+        let length = attributed.length
+        guard length > 0 else { return Text("") }
+
+        let nsStr = attributed.string as NSString
+        var combined: Text?
+        attributed.enumerateAttributes(in: NSRange(location: 0, length: length), options: []) { attrs, range, _ in
+            let pieceStr = nsStr.substring(with: range)
+            let font = attrs[.font] as? NSFont
+            let pointSize = font?.pointSize ?? fallbackSize
+            let symTraits = font?.fontDescriptor.symbolicTraits ?? []
+            let mgrTraits = font.map { NSFontManager.shared.traits(of: $0) } ?? []
+            let bold = symTraits.contains(.bold) || mgrTraits.contains(.boldFontMask)
+            let italic = symTraits.contains(.italic) || mgrTraits.contains(.italicFontMask)
+            let mono = symTraits.contains(.monoSpace)
+            let serif = (font?.familyName?.lowercased().contains("georgia") == true)
+            let strike = ((attrs[.strikethroughStyle] as? Int) ?? 0) != 0
+            let underline = ((attrs[.underlineStyle] as? Int) ?? 0) != 0
+            let baseline = (attrs[.baselineOffset] as? CGFloat) ?? 0
+            let fgColor = (attrs[.foregroundColor] as? NSColor) ?? .labelColor
+
+            let swiftFont: Font
+            if mono {
+                swiftFont = .system(size: pointSize, weight: bold ? .bold : .regular, design: .monospaced)
+            } else if serif {
+                swiftFont = .system(size: pointSize, weight: bold ? .bold : .regular, design: .serif)
+            } else {
+                swiftFont = .system(size: pointSize, weight: bold ? .bold : .regular, design: .default)
+            }
+
+            var runText = Text(pieceStr)
+                .font(swiftFont)
+                .foregroundColor(Color(fgColor))
+            if italic {
+                runText = runText.italic()
+            }
+            if strike {
+                runText = runText.strikethrough()
+            }
+            if underline {
+                runText = runText.underline()
+            }
+            if abs(baseline) > 0.1 {
+                runText = runText.baselineOffset(baseline)
+            }
+            combined = combined.map { $0 + runText } ?? runText
+        }
+        return combined ?? Text("")
     }
 
     static func build(
@@ -590,6 +659,38 @@ enum InlineRichTextBuilder {
                         )
                         idx = input.index(after: close)
                         continue
+                    }
+                }
+            }
+
+            // 7b. Markdown [label](url)
+            if ch == "[" {
+                let afterOpen = input.index(after: idx)
+                if let closeBracket = input[afterOpen...].firstIndex(of: "]") {
+                    let afterBracket = input.index(after: closeBracket)
+                    if afterBracket < input.endIndex && input[afterBracket] == "(" {
+                        let afterParen = input.index(after: afterBracket)
+                        if let closeParen = input[afterParen...].firstIndex(of: ")") {
+                            let urlCandidate = String(input[afterParen..<closeParen]).trimmingCharacters(in: .whitespaces)
+                            if urlCandidate.hasPrefix("http://") || urlCandidate.hasPrefix("https://"),
+                               let url = URL(string: urlCandidate) {
+                                flushPlain()
+                                let linkLabel = String(input[afterOpen..<closeBracket])
+                                var attrs = makeAttributes(
+                                    size: size,
+                                    bold: isBold,
+                                    italic: isItalic,
+                                    strike: isStrike,
+                                    baselineOffset: baselineOffset,
+                                    color: .linkColor
+                                )
+                                attrs[.link] = url
+                                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                                output.append(NSAttributedString(string: decodeHtmlEntities(linkLabel), attributes: attrs))
+                                idx = input.index(after: closeParen)
+                                continue
+                            }
+                        }
                     }
                 }
             }

@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 public enum AttachmentError: Error, LocalizedError, Equatable {
     case fileNotFound(String)
     case unsupportedFileType(String)
+    case fileTooLarge(String, sizeDescription: String, limitDescription: String)
     case unreadableFile(String)
     case binaryFileNotSupported(String)
     case processingFailed(String)
@@ -19,6 +20,8 @@ public enum AttachmentError: Error, LocalizedError, Equatable {
             return "File not found: \(name)."
         case .unsupportedFileType(let name):
             return "Unsupported file type: \(name)."
+        case .fileTooLarge(let name, let sizeDesc, let limitDesc):
+            return "\(name) is too large (\(sizeDesc)). Maximum allowed size is \(limitDesc)."
         case .unreadableFile(let name):
             return "Could not read file: \(name)."
         case .binaryFileNotSupported(let name):
@@ -35,19 +38,28 @@ public final class AttachmentProcessor: Sendable {
     public let maxVideoFrames: Int
     public let maxVideoDimension: Int
     public let maxExtractedCharacters: Int
+    public let maxImageBytes: Int64
+    public let maxVideoBytes: Int64
+    public let maxDocumentBytes: Int64
 
     public init(
         storageDirectory: URL = AttachmentProcessor.defaultStorageDirectory(),
         maxImageDimension: Int = 1536,
         maxVideoFrames: Int = 6,
         maxVideoDimension: Int = 1024,
-        maxExtractedCharacters: Int = 64_000
+        maxExtractedCharacters: Int = 64_000,
+        maxImageBytes: Int64 = 50 * 1024 * 1024,
+        maxVideoBytes: Int64 = 300 * 1024 * 1024,
+        maxDocumentBytes: Int64 = 25 * 1024 * 1024
     ) {
         self.storageDirectory = storageDirectory
         self.maxImageDimension = maxImageDimension
         self.maxVideoFrames = maxVideoFrames
         self.maxVideoDimension = maxVideoDimension
         self.maxExtractedCharacters = maxExtractedCharacters
+        self.maxImageBytes = maxImageBytes
+        self.maxVideoBytes = maxVideoBytes
+        self.maxDocumentBytes = maxDocumentBytes
     }
 
     public static func defaultStorageDirectory(appName: String = "OllaMac") -> URL {
@@ -167,14 +179,35 @@ public final class AttachmentProcessor: Sendable {
         let maxVidFrames = self.maxVideoFrames
         let maxVidDim = self.maxVideoDimension
         let maxChars = self.maxExtractedCharacters
+        let maxImgBytes = self.maxImageBytes
+        let maxVidBytes = self.maxVideoBytes
+        let maxDocBytes = self.maxDocumentBytes
 
         return try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             guard fm.fileExists(atPath: url.path) else {
                 throw AttachmentError.fileNotFound(url.lastPathComponent)
             }
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                throw AttachmentError.unsupportedFileType(url.lastPathComponent)
+            }
             guard let kind = AttachmentProcessor.classify(url: url) else {
                 throw AttachmentError.unsupportedFileType(url.lastPathComponent)
+            }
+
+            let sourceAttrs = try? fm.attributesOfItem(atPath: url.path)
+            let sourceSize = (sourceAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+            let limitBytes: Int64
+            switch kind {
+            case .image: limitBytes = maxImgBytes
+            case .video: limitBytes = maxVidBytes
+            case .document: limitBytes = maxDocBytes
+            }
+            if sourceSize > limitBytes {
+                let actualDesc = ByteCountFormatter.string(fromByteCount: sourceSize, countStyle: .file)
+                let limitDesc = ByteCountFormatter.string(fromByteCount: limitBytes, countStyle: .file)
+                throw AttachmentError.fileTooLarge(url.lastPathComponent, sizeDescription: actualDesc, limitDescription: limitDesc)
             }
 
             try fm.createDirectory(at: storageDir, withIntermediateDirectories: true)
@@ -257,6 +290,13 @@ public final class AttachmentProcessor: Sendable {
     public func processImageData(_ data: Data, filename: String = "Clipboard.png") async throws -> PreparedAttachment {
         let storageDir = self.storageDirectory
         let maxImgDim = self.maxImageDimension
+        let maxImgBytes = self.maxImageBytes
+
+        if Int64(data.count) > maxImgBytes {
+            let actualDesc = ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+            let limitDesc = ByteCountFormatter.string(fromByteCount: maxImgBytes, countStyle: .file)
+            throw AttachmentError.fileTooLarge(filename, sizeDescription: actualDesc, limitDescription: limitDesc)
+        }
 
         return try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default

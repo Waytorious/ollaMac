@@ -51,50 +51,69 @@ extension NSBezierPath {
     }
 }
 
-func speechBubblePath(in rect: CGRect) -> CGPath {
-    let minX = rect.minX
-    let maxX = rect.maxX
-    let minY = rect.minY
-    let maxY = rect.maxY
-    let width = rect.width
-    let height = rect.height
+func makeSpeechCardPath(in rect: CGRect, tailOnLeft: Bool = true) -> CGPath {
+    let w = rect.width
+    let h = rect.height
+    let x = rect.minX
+    let y = rect.minY
+    let r = min(w, h) * 0.30
+    let bodyBottom = y + h * 0.12
+    let bodyRect = CGRect(x: x, y: bodyBottom, width: w, height: h * 0.88)
 
-    let bodyRect = CGRect(
-        x: minX,
-        y: minY + height * 0.08,
-        width: width,
-        height: height * 0.92
+    let path = CGMutablePath()
+    path.move(to: CGPoint(x: bodyRect.minX + r, y: bodyRect.maxY))
+    path.addLine(to: CGPoint(x: bodyRect.maxX - r, y: bodyRect.maxY))
+    path.addArc(tangent1End: CGPoint(x: bodyRect.maxX, y: bodyRect.maxY),
+                tangent2End: CGPoint(x: bodyRect.maxX, y: bodyRect.maxY - r),
+                radius: r)
+    path.addLine(to: CGPoint(x: bodyRect.maxX, y: bodyRect.minY + r))
+    path.addArc(tangent1End: CGPoint(x: bodyRect.maxX, y: bodyRect.minY),
+                tangent2End: CGPoint(x: bodyRect.maxX - r, y: bodyRect.minY),
+                radius: r)
+
+    path.addLine(to: CGPoint(x: x + w * 0.36, y: bodyRect.minY))
+    path.addCurve(
+        to: CGPoint(x: x + w * 0.14, y: y),
+        control1: CGPoint(x: x + w * 0.27, y: bodyRect.minY - h * 0.04),
+        control2: CGPoint(x: x + w * 0.19, y: y + h * 0.01)
     )
-    let rx = bodyRect.width * 0.44
-    let ry = bodyRect.height * 0.48
-    let oval = CGMutablePath()
-    oval.addEllipse(in: bodyRect)
-
-    // Classic bottom-left speech bubble tail merged cleanly with the oval body.
-    let tail = CGMutablePath()
-    let startX = minX + width * 0.25
-    let startY = bodyRect.minY + bodyRect.height * 0.16
-    tail.move(to: CGPoint(x: startX, y: startY))
-    tail.addCurve(
-        to: CGPoint(x: minX + width * 0.03, y: minY),
-        control1: CGPoint(x: minX + width * 0.19, y: minY + height * 0.03),
-        control2: CGPoint(x: minX + width * 0.10, y: minY - height * 0.01)
+    path.addCurve(
+        to: CGPoint(x: x + w * 0.21, y: bodyRect.minY + h * 0.03),
+        control1: CGPoint(x: x + w * 0.16, y: y + h * 0.07),
+        control2: CGPoint(x: x + w * 0.18, y: bodyRect.minY)
     )
-    tail.addCurve(
-        to: CGPoint(x: minX + width * 0.39, y: bodyRect.minY + bodyRect.height * 0.04),
-        control1: CGPoint(x: minX + width * 0.16, y: minY + height * 0.01),
-        control2: CGPoint(x: minX + width * 0.29, y: bodyRect.minY - height * 0.01)
+    path.addCurve(
+        to: CGPoint(x: bodyRect.minX, y: bodyRect.minY + r),
+        control1: CGPoint(x: bodyRect.minX + r * 0.45, y: bodyRect.minY + h * 0.04),
+        control2: CGPoint(x: bodyRect.minX, y: bodyRect.minY + r * 0.5)
     )
-    tail.closeSubpath()
+    path.addLine(to: CGPoint(x: bodyRect.minX, y: bodyRect.maxY - r))
+    path.addArc(tangent1End: CGPoint(x: bodyRect.minX, y: bodyRect.maxY),
+                tangent2End: CGPoint(x: bodyRect.minX + r, y: bodyRect.maxY),
+                radius: r)
+    path.closeSubpath()
 
-    _ = rx
-    _ = ry
+    if !tailOnLeft {
+        var transform = CGAffineTransform(translationX: rect.minX * 2 + w, y: 0).scaledBy(x: -1, y: 1)
+        return path.copy(using: &transform) ?? path
+    }
+    return path
+}
 
-    let combined = CGMutablePath()
-    combined.addPath(oval)
-    combined.addPath(tail)
-    let _ = (maxX, maxY)
-    return combined
+func makeSparkPath(center: CGPoint, radius: CGFloat, innerRatio: CGFloat = 0.24) -> CGPath {
+    let p = CGMutablePath()
+    let inner = radius * innerRatio
+    p.move(to: CGPoint(x: center.x, y: center.y + radius))
+    p.addQuadCurve(to: CGPoint(x: center.x + radius, y: center.y),
+                   control: CGPoint(x: center.x + inner, y: center.y + inner))
+    p.addQuadCurve(to: CGPoint(x: center.x, y: center.y - radius),
+                   control: CGPoint(x: center.x + inner, y: center.y - inner))
+    p.addQuadCurve(to: CGPoint(x: center.x - radius, y: center.y),
+                   control: CGPoint(x: center.x - inner, y: center.y - inner))
+    p.addQuadCurve(to: CGPoint(x: center.x, y: center.y + radius),
+                   control: CGPoint(x: center.x - inner, y: center.y + inner))
+    p.closeSubpath()
+    return p
 }
 
 func renderIconPNG(pixels: Int, to url: URL) throws {
@@ -127,100 +146,143 @@ func renderIconPNG(pixels: Int, to url: URL) throws {
     let canvas = CGRect(x: 0, y: 0, width: size, height: size)
     ctx.clear(canvas)
 
-    // macOS HIG squircle inset (~10% padding around icon tile)
     let inset = size * 0.098
     let tileRect = canvas.insetBy(dx: inset, dy: inset)
     let cornerRadius = tileRect.width * 0.225
     let tilePath = squirclePath(in: tileRect, cornerRadius: cornerRadius)
 
-    // Soft drop shadow beneath squircle
+    // Outer elevation shadow
     ctx.saveGState()
     ctx.setShadow(
         offset: CGSize(width: 0, height: -size * 0.018),
-        blur: size * 0.035,
-        color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.28)
+        blur: size * 0.036,
+        color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.34)
     )
     ctx.addPath(tilePath)
-    ctx.setFillColor(CGColor(red: 0.0, green: 0.48, blue: 1.0, alpha: 1.0))
+    ctx.setFillColor(CGColor(red: 0.04, green: 0.14, blue: 0.36, alpha: 1.0))
     ctx.fillPath()
     ctx.restoreGState()
 
-    // Gradient fill inside clipped squircle
     ctx.saveGState()
     ctx.addPath(tilePath)
     ctx.clip()
 
     let colorSpace = CGColorSpaceCreateDeviceRGB()
-    let gradientColors = [
-        CGColor(red: 0.24, green: 0.76, blue: 1.00, alpha: 1.0),
-        CGColor(red: 0.00, green: 0.47, blue: 0.99, alpha: 1.0)
+    let bgColors = [
+        CGColor(red: 0.15, green: 0.68, blue: 1.00, alpha: 1.0),
+        CGColor(red: 0.03, green: 0.42, blue: 0.96, alpha: 1.0),
+        CGColor(red: 0.03, green: 0.19, blue: 0.64, alpha: 1.0)
     ] as CFArray
-    if let gradient = CGGradient(colorsSpace: colorSpace, colors: gradientColors, locations: [0.0, 1.0]) {
-        // CoreGraphics Y goes bottom->top, so top is tileRect.maxY
+    if let bgGrad = CGGradient(colorsSpace: colorSpace, colors: bgColors, locations: [0.0, 0.55, 1.0]) {
         ctx.drawLinearGradient(
-            gradient,
+            bgGrad,
             start: CGPoint(x: tileRect.midX, y: tileRect.maxY),
             end: CGPoint(x: tileRect.midX, y: tileRect.minY),
             options: []
         )
     }
 
-    // Subtle top specular highlight
-    let highlightColors = [
-        CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.24),
-        CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.0)
+    // Subtle upper highlight
+    let glowColors = [
+        CGColor(red: 0.65, green: 0.92, blue: 1.0, alpha: 0.30),
+        CGColor(red: 0.15, green: 0.55, blue: 1.0, alpha: 0.0)
     ] as CFArray
-    if let highlight = CGGradient(colorsSpace: colorSpace, colors: highlightColors, locations: [0.0, 1.0]) {
-        ctx.drawLinearGradient(
-            highlight,
-            start: CGPoint(x: tileRect.midX, y: tileRect.maxY),
-            end: CGPoint(x: tileRect.midX, y: tileRect.midY + tileRect.height * 0.08),
+    if let glow = CGGradient(colorsSpace: colorSpace, colors: glowColors, locations: [0.0, 1.0]) {
+        ctx.drawRadialGradient(
+            glow,
+            startCenter: CGPoint(x: tileRect.midX - tileRect.width * 0.1, y: tileRect.maxY - tileRect.height * 0.12),
+            startRadius: 0,
+            endCenter: CGPoint(x: tileRect.midX - tileRect.width * 0.1, y: tileRect.maxY - tileRect.height * 0.12),
+            endRadius: tileRect.width * 0.72,
             options: []
         )
     }
 
-    // Crisp white speech bubble
-    let bubbleW = tileRect.width * 0.64
-    let bubbleH = tileRect.height * 0.56
-    let bubbleRect = CGRect(
-        x: tileRect.midX - bubbleW * 0.50,
-        y: tileRect.midY - bubbleH * 0.52,
-        width: bubbleW,
-        height: bubbleH
+    // Secondary translucent frost bubble tucked behind upper-right
+    let backW = tileRect.width * 0.48
+    let backH = tileRect.height * 0.42
+    let backRect = CGRect(
+        x: tileRect.maxX - tileRect.width * 0.14 - backW,
+        y: tileRect.maxY - tileRect.height * 0.16 - backH,
+        width: backW,
+        height: backH
     )
-    let bubblePath = speechBubblePath(in: bubbleRect)
-
+    let backPath = makeSpeechCardPath(in: backRect, tailOnLeft: false)
     ctx.saveGState()
-    ctx.setShadow(
-        offset: CGSize(width: 0, height: -size * 0.012),
-        blur: size * 0.025,
-        color: CGColor(red: 0.0, green: 0.16, blue: 0.45, alpha: 0.24)
-    )
-    ctx.addPath(bubblePath)
-    ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.98))
+    ctx.addPath(backPath)
+    ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.28))
     ctx.fillPath()
     ctx.restoreGState()
 
-    // Three clean typing dots inside the bubble
-    let dotRadius = bubbleW * 0.068
-    let dotCenterY = bubbleRect.minY + bubbleRect.height * 0.54
-    let dotOffsets: [CGFloat] = [-bubbleW * 0.19, 0.0, bubbleW * 0.19]
-    let dotAlphas: [CGFloat] = [0.55, 0.78, 1.0]
+    // Main luminous foreground bubble
+    let frontW = tileRect.width * 0.61
+    let frontH = tileRect.height * 0.54
+    let frontRect = CGRect(
+        x: tileRect.minX + tileRect.width * 0.14,
+        y: tileRect.minY + tileRect.height * 0.18,
+        width: frontW,
+        height: frontH
+    )
+    let frontPath = makeSpeechCardPath(in: frontRect, tailOnLeft: true)
 
-    for (offset, alpha) in zip(dotOffsets, dotAlphas) {
-        let dotRect = CGRect(
-            x: bubbleRect.midX + offset - dotRadius,
-            y: dotCenterY - dotRadius,
-            width: dotRadius * 2.0,
-            height: dotRadius * 2.0
+    ctx.saveGState()
+    ctx.setShadow(
+        offset: CGSize(width: 0, height: -size * 0.014),
+        blur: size * 0.032,
+        color: CGColor(red: 0.0, green: 0.12, blue: 0.42, alpha: 0.34)
+    )
+    ctx.addPath(frontPath)
+    ctx.setFillColor(CGColor(red: 0.99, green: 0.995, blue: 1.0, alpha: 1.0))
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    ctx.saveGState()
+    ctx.addPath(frontPath)
+    ctx.clip()
+    let frontGradColors = [
+        CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
+        CGColor(red: 0.89, green: 0.94, blue: 1.0, alpha: 1.0)
+    ] as CFArray
+    if let frontGrad = CGGradient(colorsSpace: colorSpace, colors: frontGradColors, locations: [0.0, 1.0]) {
+        ctx.drawLinearGradient(
+            frontGrad,
+            start: CGPoint(x: frontRect.midX, y: frontRect.maxY),
+            end: CGPoint(x: frontRect.midX, y: frontRect.minY),
+            options: []
         )
-        ctx.setFillColor(CGColor(red: 0.00, green: 0.48, blue: 1.00, alpha: alpha))
-        ctx.fillEllipse(in: dotRect)
+    }
+    ctx.restoreGState()
+
+    // Crisp dual 4-point intelligence sparkles inside main bubble
+    let bubbleBodyMidY = frontRect.minY + frontH * 0.56
+    let primarySparkCenter = CGPoint(x: frontRect.midX - frontW * 0.06, y: bubbleBodyMidY)
+    let secondarySparkCenter = CGPoint(x: frontRect.midX + frontW * 0.21, y: bubbleBodyMidY + frontH * 0.15)
+    let primarySpark = makeSparkPath(center: primarySparkCenter, radius: frontW * 0.22, innerRatio: 0.26)
+    let secondarySpark = makeSparkPath(center: secondarySparkCenter, radius: frontW * 0.095, innerRatio: 0.28)
+
+    for spark in [primarySpark, secondarySpark] {
+        ctx.saveGState()
+        ctx.addPath(spark)
+        ctx.clip()
+        let sparkColors = [
+            CGColor(red: 0.14, green: 0.62, blue: 1.0, alpha: 1.0),
+            CGColor(red: 0.02, green: 0.36, blue: 0.92, alpha: 1.0)
+        ] as CFArray
+        if let sg = CGGradient(colorsSpace: colorSpace, colors: sparkColors, locations: [0.0, 1.0]) {
+            let b = spark.boundingBox
+            ctx.drawLinearGradient(
+                sg,
+                start: CGPoint(x: b.midX, y: b.maxY),
+                end: CGPoint(x: b.midX, y: b.minY),
+                options: []
+            )
+        }
+        ctx.restoreGState()
     }
 
-    // Subtle inner 1px rim around squircle for HIG crispness
+    // Crisp HIG inner border rim
     ctx.addPath(tilePath)
-    ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.18))
+    ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.24))
     ctx.setLineWidth(max(1.0, size * 0.004))
     ctx.strokePath()
 

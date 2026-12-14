@@ -8,23 +8,106 @@ extension Notification.Name {
     static let ollamacFocusComposer = Notification.Name("OllaMac.focusComposer")
 }
 
+enum ChatExportFormat: Int, CaseIterable {
+    case visualMarkdown = 0
+    case htmlDocument = 1
+    case plainMarkdown = 2
+
+    var displayName: String {
+        switch self {
+        case .visualMarkdown: return "Visual Markdown — Blue & Grey Bubbles (.md)"
+        case .htmlDocument: return "HTML Document (.html)"
+        case .plainMarkdown: return "Plain Markdown (.md)"
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .visualMarkdown, .plainMarkdown: return "md"
+        case .htmlDocument: return "html"
+        }
+    }
+}
+
 @MainActor
 enum ConversationExporter {
+    @MainActor
+    private final class ExportAccessoryHandler: NSObject {
+        weak var savePanel: NSSavePanel?
+        weak var popup: NSPopUpButton?
+        let baseName: String
+
+        init(savePanel: NSSavePanel, baseName: String) {
+            self.savePanel = savePanel
+            self.baseName = baseName
+        }
+
+        @objc func formatChanged(_ sender: NSPopUpButton) {
+            guard let panel = savePanel else { return }
+            let format = ChatExportFormat(rawValue: sender.indexOfSelectedItem) ?? .visualMarkdown
+            let ext = format.fileExtension
+            panel.allowedContentTypes = [UTType(filenameExtension: ext) ?? .plainText]
+            panel.nameFieldStringValue = "\(baseName).\(ext)"
+        }
+    }
+
     static func exportConversation(id: String, controller: ChatController) {
-        guard let markdown = controller.exportConversationMarkdown(id: id) else { return }
         let rawTitle = controller.conversations.first(where: { $0.id == id })?.title ?? "Conversation"
         let sanitized = rawTitle
             .components(separatedBy: CharacterSet(charactersIn: "/:\\?%*|\"<>"))
             .joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let filename = (sanitized.isEmpty ? "Conversation" : sanitized) + ".md"
+        let baseName = sanitized.isEmpty ? "Conversation" : sanitized
 
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = filename
+        panel.nameFieldStringValue = "\(baseName).md"
         panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
-        if panel.runModal() == .OK, let dest = panel.url {
-            try? Data(markdown.utf8).write(to: dest, options: .atomic)
+
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 390, height: 42))
+        let label = NSTextField(labelWithString: "Format:")
+        label.font = NSFont.systemFont(ofSize: 12)
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for fmt in ChatExportFormat.allCases {
+            popup.addItem(withTitle: fmt.displayName)
+        }
+        popup.selectItem(at: 0)
+        popup.translatesAutoresizingMaskIntoConstraints = false
+
+        let handler = ExportAccessoryHandler(savePanel: panel, baseName: baseName)
+        handler.popup = popup
+        popup.target = handler
+        popup.action = #selector(ExportAccessoryHandler.formatChanged(_:))
+
+        accessory.addSubview(label)
+        accessory.addSubview(popup)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: accessory.leadingAnchor, constant: 12),
+            label.centerYAnchor.constraint(equalTo: accessory.centerYAnchor),
+            popup.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 8),
+            popup.trailingAnchor.constraint(equalTo: accessory.trailingAnchor, constant: -12),
+            popup.centerYAnchor.constraint(equalTo: accessory.centerYAnchor)
+        ])
+        panel.accessoryView = accessory
+
+        withExtendedLifetime(handler) {
+            if panel.runModal() == .OK, let dest = panel.url {
+                let selectedFormat = ChatExportFormat(rawValue: popup.indexOfSelectedItem) ?? .visualMarkdown
+                let output: String?
+                switch selectedFormat {
+                case .visualMarkdown:
+                    output = controller.exportConversationVisualMarkdown(id: id)
+                case .htmlDocument:
+                    output = controller.exportConversationHTML(id: id)
+                case .plainMarkdown:
+                    output = controller.exportConversationMarkdown(id: id)
+                }
+                if let output {
+                    try? Data(output.utf8).write(to: dest, options: .atomic)
+                }
+            }
         }
     }
 }
@@ -34,7 +117,7 @@ struct SidebarView: View {
 
     @State private var searchText: String = ""
     @State private var searchHits: [SearchHitRecord] = []
-    @State private var renamingConversation: ConversationRecord?
+    @State private var editingConversationId: String?
     @State private var renameDraft: String = ""
 
     private var pinnedConversations: [ConversationRecord] {
@@ -51,7 +134,6 @@ struct SidebarView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                // Leave room for full-size titlebar traffic lights
                 HStack(spacing: 8) {
                     SidebarSearchField(text: $searchText, placeholder: "Search")
                         .frame(height: 26)
@@ -79,7 +161,7 @@ struct SidebarView: View {
                     .opacity(0.45)
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 2) {
                         if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             searchResultsSection
                         } else if chatController.conversations.isEmpty {
@@ -124,16 +206,6 @@ struct SidebarView: View {
             } else {
                 searchHits = chatController.searchConversations(query: trimmed)
             }
-        }
-        .sheet(item: $renamingConversation) { conv in
-            RenameConversationSheet(
-                title: $renameDraft,
-                onCancel: { renamingConversation = nil },
-                onSave: {
-                    chatController.renameConversation(id: conv.id, title: renameDraft)
-                    renamingConversation = nil
-                }
-            )
         }
     }
 
@@ -210,25 +282,40 @@ struct SidebarView: View {
 
     private func conversationRow(_ conv: ConversationRecord) -> some View {
         let isSelected = chatController.selectedConversationId == conv.id
+        let isEditing = editingConversationId == conv.id
         return ConversationRowView(
             conversation: conv,
             isSelected: isSelected,
             isGenerating: chatController.isGenerating(conversationId: conv.id),
+            isEditingTitle: isEditing,
+            renameDraft: isEditing ? $renameDraft : .constant(conv.title),
             timestampText: Self.formatRelativeTimestamp(conv.updatedAt),
             onSelect: {
-                chatController.selectConversation(id: conv.id)
+                if !isEditing {
+                    chatController.selectConversation(id: conv.id)
+                }
             },
             onTogglePin: {
                 chatController.togglePin(id: conv.id)
             },
-            onRename: {
+            onBeginRename: {
                 renameDraft = conv.title
-                renamingConversation = conv
+                editingConversationId = conv.id
+            },
+            onCommitRename: { newTitle in
+                chatController.renameConversation(id: conv.id, title: newTitle)
+                editingConversationId = nil
+            },
+            onCancelRename: {
+                editingConversationId = nil
             },
             onExport: {
                 ConversationExporter.exportConversation(id: conv.id, controller: chatController)
             },
             onDelete: {
+                if editingConversationId == conv.id {
+                    editingConversationId = nil
+                }
                 chatController.deleteConversation(id: conv.id)
             }
         )
@@ -254,110 +341,212 @@ private struct ConversationRowView: View {
     let conversation: ConversationRecord
     let isSelected: Bool
     let isGenerating: Bool
+    let isEditingTitle: Bool
+    @Binding var renameDraft: String
     let timestampText: String
     let onSelect: () -> Void
     let onTogglePin: () -> Void
-    let onRename: () -> Void
+    let onBeginRename: () -> Void
+    let onCommitRename: (String) -> Void
+    let onCancelRename: () -> Void
     let onExport: () -> Void
     let onDelete: () -> Void
 
-    private var avatarLetter: String {
-        let source = conversation.modelName.isEmpty ? conversation.title : conversation.modelName
-        return String(source.prefix(1)).uppercased()
-    }
+    @State private var isHovering = false
 
     private var previewText: String {
         if !conversation.lastPreview.isEmpty {
-            return conversation.lastPreview
+            return Self.cleanSnippet(conversation.lastPreview)
         }
         return conversation.modelName.isEmpty ? "No messages yet" : conversation.modelName
     }
 
     var body: some View {
         Button(action: onSelect) {
-            HStack(alignment: .center, spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(AppTheme.avatarColor(for: conversation.modelName.isEmpty ? conversation.id : conversation.modelName))
-                        .frame(width: 36, height: 36)
-                    Text(avatarLetter.isEmpty ? "O" : avatarLetter)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.white)
-                }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    if conversation.pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(isSelected ? Color.white.opacity(0.9) : Color.accentColor)
+                    }
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        if conversation.pinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 9))
-                                .foregroundColor(isSelected ? Color.white.opacity(0.9) : Color.accentColor)
-                        }
+                    if isEditingTitle {
+                        InlineRenameTextField(
+                            text: $renameDraft,
+                            isSelectedRow: isSelected,
+                            onCommit: onCommitRename,
+                            onCancel: onCancelRename
+                        )
+                        .frame(height: 18)
+                    } else {
                         Text(conversation.title)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(isSelected ? .white : Color(NSColor.labelColor))
                             .lineLimit(1)
-                        Spacer()
-                        if isGenerating {
-                            ProgressView()
-                                .scaleEffect(0.45)
-                                .frame(width: 12, height: 12)
-                                .help("Generating response…")
-                        }
-                        Text(timestampText)
-                            .font(.system(size: 11))
-                            .foregroundColor(isSelected ? Color.white.opacity(0.85) : Color(NSColor.secondaryLabelColor))
                     }
 
-                    Text(previewText)
-                        .font(.system(size: 11.5))
+                    Spacer(minLength: 4)
+
+                    if isGenerating {
+                        ProgressView()
+                            .scaleEffect(0.45)
+                            .frame(width: 12, height: 12)
+                            .help("Generating response…")
+                    }
+
+                    if !isEditingTitle && isHovering {
+                        Button(action: onTogglePin) {
+                            Image(systemName: conversation.pinned ? "pin.slash" : "pin")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(isSelected ? Color.white.opacity(0.9) : Color(NSColor.secondaryLabelColor))
+                                .frame(width: 16, height: 16)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                        .help(conversation.pinned ? "Unpin Chat" : "Pin Chat")
+                    }
+
+                    Text(timestampText)
+                        .font(.system(size: 11))
                         .foregroundColor(isSelected ? Color.white.opacity(0.85) : Color(NSColor.secondaryLabelColor))
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
+
+                Text(previewText)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(isSelected ? Color.white.opacity(0.85) : Color(NSColor.secondaryLabelColor))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color.accentColor : Color.clear)
+                    .fill(isSelected ? Color.accentColor : (isHovering ? Color(NSColor.labelColor).opacity(0.05) : Color.clear))
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
+        .onHover { hovering in
+            isHovering = hovering
+        }
         .contextMenu {
             Button(conversation.pinned ? "Unpin" : "Pin", action: onTogglePin)
-            Button("Rename…", action: onRename)
-            Button("Export as Markdown…", action: onExport)
+            Button("Rename", action: onBeginRename)
+            Button("Export Chat…", action: onExport)
             Divider()
             Button("Delete", action: onDelete)
         }
     }
+
+    private static func cleanSnippet(_ raw: String) -> String {
+        var s = raw
+            .replacingOccurrences(of: "<think>", with: "")
+            .replacingOccurrences(of: "</think>", with: " ")
+            .replacingOccurrences(of: "```", with: "")
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "$$", with: "")
+            .replacingOccurrences(of: "$", with: "")
+        while s.hasPrefix("#") {
+            s.removeFirst()
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
-private struct RenameConversationSheet: View {
-    @Binding var title: String
+private struct InlineRenameTextField: NSViewRepresentable {
+    @Binding var text: String
+    let isSelectedRow: Bool
+    let onCommit: (String) -> Void
     let onCancel: () -> Void
-    let onSave: () -> Void
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Rename Conversation")
-                .font(.headline)
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, onCommit: onCommit, onCancel: onCancel)
+    }
 
-            TextField("Title", text: $title, onCommit: onSave)
-                .textFieldStyle(RoundedBorderTextFieldStyle())
-                .frame(width: 280)
+    func makeNSView(context: Context) -> NSTextField {
+        let tf = NSTextField()
+        tf.stringValue = text
+        tf.isBordered = true
+        tf.isBezeled = true
+        tf.bezelStyle = .roundedBezel
+        tf.focusRingType = .none
+        tf.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        tf.delegate = context.coordinator
+        tf.drawsBackground = true
+        tf.backgroundColor = NSColor.textBackgroundColor
+        tf.textColor = NSColor.labelColor
+        DispatchQueue.main.async {
+            tf.window?.makeFirstResponder(tf)
+            tf.currentEditor()?.selectAll(nil)
+        }
+        return tf
+    }
 
-            HStack {
-                Spacer()
-                Button("Cancel", action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-                Button("Save", action: onSave)
-                    .keyboardShortcut(.defaultAction)
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.onCommit = onCommit
+        context.coordinator.onCancel = onCancel
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        @Binding var text: String
+        var onCommit: (String) -> Void
+        var onCancel: () -> Void
+        private var didFinish = false
+
+        init(
+            text: Binding<String>,
+            onCommit: @escaping (String) -> Void,
+            onCancel: @escaping () -> Void
+        ) {
+            _text = text
+            self.onCommit = onCommit
+            self.onCancel = onCancel
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            if let tf = obj.object as? NSTextField {
+                text = tf.stringValue
             }
         }
-        .padding(20)
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            guard !didFinish else { return }
+            didFinish = true
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                onCancel()
+            } else {
+                onCommit(trimmed)
+            }
+        }
+
+        func control(
+            _ control: NSControl,
+            textView: NSTextView,
+            doCommandBy commandSelector: Selector
+        ) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                guard !didFinish else { return true }
+                didFinish = true
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    onCancel()
+                } else {
+                    onCommit(trimmed)
+                }
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                guard !didFinish else { return true }
+                didFinish = true
+                onCancel()
+                return true
+            }
+            return false
+        }
     }
 }
 

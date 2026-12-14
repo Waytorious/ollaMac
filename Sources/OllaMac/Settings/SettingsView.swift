@@ -151,8 +151,10 @@ struct SettingsView: View {
                     .pickerStyle(SegmentedPickerStyle())
                     .frame(width: 240)
                 }
+                Toggle("Hide thought process by default", isOn: $settingsStore.generation.hideThinkingByDefault)
+                Toggle("Enable Web Access by default for chats", isOn: $settingsStore.generation.webAccessDefaultEnabled)
                 HStack {
-                    Text("Keep Alive (e.g. 5m, 1h, 0, -1)")
+                    Text("Keep Alive (e.g. 5m, 15m, 1h, -1)")
                     Spacer()
                     TextField("Auto", text: $settingsStore.generation.keepAlive)
                         .textFieldStyle(RoundedBorderTextFieldStyle())
@@ -278,6 +280,21 @@ struct SettingsView: View {
                         .textFieldStyle(RoundedBorderTextFieldStyle())
                         .frame(width: 120)
                 }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("16 GB Unified Memory Optimization")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("Enables Flash Attention, q8_0 KV cache, 1 loaded model, and 15m keep-alive to prevent slow reloads.")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("Apply Preset") {
+                        settingsStore.server.applyLowMemoryPreset()
+                    }
+                }
+                .padding(.top, 2)
             }
 
             sectionBox("Diagnostics") {

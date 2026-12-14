@@ -42,8 +42,9 @@ public struct AdaptiveSurfaceView: NSViewRepresentable {
         view.state = .followsWindowActiveState
         switch role {
         case .sidebar:
-            view.material = .sidebar
+            view.material = .hudWindow
             view.blendingMode = .behindWindow
+            view.isEmphasized = false
         case .header:
             view.material = .headerView
             view.blendingMode = .withinWindow

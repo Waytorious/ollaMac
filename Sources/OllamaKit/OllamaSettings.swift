@@ -59,6 +59,8 @@ public struct OllamaGenerationSettings: Codable, Equatable, Sendable {
     public var numThread: Int?
     public var numGPU: Int?
     public var thinking: ThinkingPreference
+    public var hideThinkingByDefault: Bool
+    public var webAccessDefaultEnabled: Bool
     public var keepAlive: String
 
     public init(
@@ -76,6 +78,8 @@ public struct OllamaGenerationSettings: Codable, Equatable, Sendable {
         numThread: Int? = nil,
         numGPU: Int? = nil,
         thinking: ThinkingPreference = .auto,
+        hideThinkingByDefault: Bool = false,
+        webAccessDefaultEnabled: Bool = false,
         keepAlive: String = ""
     ) {
         self.systemPrompt = systemPrompt
@@ -92,7 +96,50 @@ public struct OllamaGenerationSettings: Codable, Equatable, Sendable {
         self.numThread = numThread
         self.numGPU = numGPU
         self.thinking = thinking
+        self.hideThinkingByDefault = hideThinkingByDefault
+        self.webAccessDefaultEnabled = webAccessDefaultEnabled
         self.keepAlive = keepAlive
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case systemPrompt
+        case contextLength
+        case maxOutputTokens
+        case temperature
+        case topP
+        case topK
+        case minP
+        case repeatPenalty
+        case repeatLastN
+        case seed
+        case stopSequences
+        case numThread
+        case numGPU
+        case thinking
+        case hideThinkingByDefault
+        case webAccessDefaultEnabled
+        case keepAlive
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? ""
+        contextLength = try c.decodeIfPresent(Int.self, forKey: .contextLength)
+        maxOutputTokens = try c.decodeIfPresent(Int.self, forKey: .maxOutputTokens)
+        temperature = try c.decodeIfPresent(Double.self, forKey: .temperature)
+        topP = try c.decodeIfPresent(Double.self, forKey: .topP)
+        topK = try c.decodeIfPresent(Int.self, forKey: .topK)
+        minP = try c.decodeIfPresent(Double.self, forKey: .minP)
+        repeatPenalty = try c.decodeIfPresent(Double.self, forKey: .repeatPenalty)
+        repeatLastN = try c.decodeIfPresent(Int.self, forKey: .repeatLastN)
+        seed = try c.decodeIfPresent(Int.self, forKey: .seed)
+        stopSequences = try c.decodeIfPresent([String].self, forKey: .stopSequences) ?? []
+        numThread = try c.decodeIfPresent(Int.self, forKey: .numThread)
+        numGPU = try c.decodeIfPresent(Int.self, forKey: .numGPU)
+        thinking = try c.decodeIfPresent(ThinkingPreference.self, forKey: .thinking) ?? .auto
+        hideThinkingByDefault = try c.decodeIfPresent(Bool.self, forKey: .hideThinkingByDefault) ?? false
+        webAccessDefaultEnabled = try c.decodeIfPresent(Bool.self, forKey: .webAccessDefaultEnabled) ?? false
+        keepAlive = try c.decodeIfPresent(String.self, forKey: .keepAlive) ?? ""
     }
 
     public func ollamaOptionsDictionary() -> [String: Any] {
@@ -171,6 +218,19 @@ public struct OllamaServerSettings: Codable, Equatable, Sendable {
     public var effectiveHost: String {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "127.0.0.1:11434" : trimmed
+    }
+
+    public static var isConstrainedMemoryMac: Bool {
+        ProcessInfo.processInfo.physicalMemory <= 17_179_869_184 // <= 16 GiB
+    }
+
+    public mutating func applyLowMemoryPreset() {
+        flashAttention = true
+        kvCacheType = .q8_0
+        maxLoadedModels = 1
+        if defaultKeepAlive.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            defaultKeepAlive = "15m"
+        }
     }
 
     public func environmentOverrides() -> [String] {

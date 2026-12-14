@@ -8,8 +8,8 @@ A native macOS GUI for [Ollama](https://ollama.com).
 - Built-in model search, download progress with speed & ETA, unload, and delete
 - Full Ollama runtime and generation controls in Settings (`⌘,`)
 - Multimodal support for photos, videos, PDFs, code, and text files with Quick Look previews
-- Rich Markdown, syntax-highlighted code blocks, and LaTeX math rendering
-- Message replies, text selection quoting, full-text search (`⌘F`), and Markdown export (`⇧⌘E`)
+- Real-time Markdown, syntax-highlighted code blocks, collapsible thinking blocks, and LaTeX math rendering
+- Toggleable Web Access, message replies, text selection quoting, inline rename, pinned chats, full-text search (`⌘F`), and visual Markdown/HTML export (`⇧⌘E`)
 - Automatic local Ollama startup on launch and clean teardown on quit
 - Universal Binary for Apple Silicon and Intel Macs
 

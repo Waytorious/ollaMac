@@ -5,9 +5,12 @@ import SwiftUI
 struct MessageBubbleView: View {
     let message: MessageRecord
     let attachments: [AttachmentRecord]
+    let webSources: [WebSearchResultItem]
     let showTail: Bool
     let isStreaming: Bool
     let streamingState: StreamingSessionState
+    let hideThinkingByDefault: Bool
+    let outgoingGradientDepth: Int
     let maxContentWidth: CGFloat
     let referencedMessage: MessageRecord?
     let isHighlighted: Bool
@@ -40,7 +43,10 @@ struct MessageBubbleView: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 6) {
             if isOutgoing {
-                Spacer(minLength: 70)
+                Spacer(minLength: 52)
+                if !isStreaming && !message.content.isEmpty {
+                    UserMessageCopyButton(messageContent: message.content)
+                }
             }
 
             VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 6) {
@@ -87,19 +93,20 @@ struct MessageBubbleView: View {
                         .padding(.vertical, 9)
                         .background(
                             ChatBubbleShape(isOutgoing: true, showTail: showTail)
-                                .fill(AppTheme.outgoingBubble)
+                                .fill(AppTheme.outgoingBubbleGradient(depthFromBottom: outgoingGradientDepth))
                         )
                     }
                 } else if isStreaming {
                     StreamingAssistantContentView(
                         messageId: message.id,
                         streamingState: streamingState,
+                        hideThinkingByDefault: hideThinkingByDefault,
                         showTail: showTail,
                         maxContentWidth: max(120, maxContentWidth - 34)
                     )
                 } else {
                     let blocks = RichTextRenderCache.shared.parsedBlocks(for: message)
-                    if !blocks.isEmpty {
+                    if !blocks.isEmpty || !webSources.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             if !message.replyQuote.isEmpty {
                                 QuotedReplyPreviewBubble(
@@ -114,15 +121,22 @@ struct MessageBubbleView: View {
                                 )
                             }
 
-                            MarkdownBlocksView(
-                                messageId: message.id,
-                                blocks: blocks,
-                                maxContentWidth: max(120, maxContentWidth - 34),
-                                isStreaming: false,
-                                onQuoteSelection: { selectedQuote in
-                                    onReply(selectedQuote)
-                                }
-                            )
+                            if !blocks.isEmpty {
+                                MarkdownBlocksView(
+                                    messageId: message.id,
+                                    blocks: blocks,
+                                    maxContentWidth: max(120, maxContentWidth - 34),
+                                    isStreaming: false,
+                                    hideThinkingByDefault: hideThinkingByDefault,
+                                    onQuoteSelection: { selectedQuote in
+                                        onReply(selectedQuote)
+                                    }
+                                )
+                            }
+
+                            if !webSources.isEmpty {
+                                WebSourcesStripView(sources: webSources)
+                            }
                         }
                         .padding(.leading, showTail ? 19 : 13)
                         .padding(.trailing, 13)
@@ -141,6 +155,11 @@ struct MessageBubbleView: View {
                     .animation(.easeOut(duration: 0.25), value: isHighlighted)
             )
             .contextMenu {
+                if !isOutgoing && !message.modelName.isEmpty {
+                    Button("Model: \(message.modelName)") {}
+                        .disabled(true)
+                    Divider()
+                }
                 if !message.content.isEmpty {
                     Button("Copy Text", action: copyMessageText)
                 }
@@ -189,18 +208,25 @@ struct MessageBubbleView: View {
 private struct StreamingAssistantContentView: View {
     let messageId: String
     @ObservedObject var streamingState: StreamingSessionState
+    let hideThinkingByDefault: Bool
     let showTail: Bool
     let maxContentWidth: CGFloat
 
     var body: some View {
         if !streamingState.blocks.isEmpty {
-            MarkdownBlocksView(
-                messageId: messageId,
-                blocks: streamingState.blocks,
-                maxContentWidth: maxContentWidth,
-                isStreaming: true,
-                onQuoteSelection: nil
-            )
+            VStack(alignment: .leading, spacing: 6) {
+                MarkdownBlocksView(
+                    messageId: messageId,
+                    blocks: streamingState.blocks,
+                    maxContentWidth: maxContentWidth,
+                    isStreaming: true,
+                    hideThinkingByDefault: hideThinkingByDefault,
+                    onQuoteSelection: nil
+                )
+                if !streamingState.webSources.isEmpty {
+                    WebSourcesStripView(sources: streamingState.webSources)
+                }
+            }
             .padding(.leading, showTail ? 19 : 13)
             .padding(.trailing, 13)
             .padding(.vertical, 10)
@@ -214,6 +240,44 @@ private struct StreamingAssistantContentView: View {
     }
 }
 
+private struct UserMessageCopyButton: View {
+    let messageContent: String
+
+    @State private var isHovering = false
+    @State private var didCopy = false
+
+    var body: some View {
+        Button(action: {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(messageContent, forType: .string)
+            didCopy = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                didCopy = false
+            }
+        }) {
+            Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(didCopy ? Color(NSColor.systemGreen) : Color(NSColor.secondaryLabelColor))
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle()
+                        .fill(Color(NSColor.controlBackgroundColor).opacity(isHovering || didCopy ? 0.9 : 0.55))
+                )
+                .overlay(
+                    Circle()
+                        .stroke(AppTheme.hairline.opacity(isHovering || didCopy ? 0.55 : 0.3), lineWidth: 0.5)
+                )
+        }
+        .buttonStyle(PlainButtonStyle())
+        .opacity(isHovering || didCopy ? 1.0 : 0.65)
+        .padding(.bottom, 2)
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        .help("Copy Message")
+    }
+}
+
 private struct AssistantActionControlsView: View {
     let messageContent: String
     let showRegenerateAlways: Bool
@@ -224,7 +288,7 @@ private struct AssistantActionControlsView: View {
     @State private var didCopy = false
 
     var body: some View {
-        HStack(spacing: 4) {
+        VStack(spacing: 4) {
             Button(action: copyMessageText) {
                 Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
                     .font(.system(size: 11, weight: .medium))
@@ -366,9 +430,10 @@ private struct AttachmentChipRow: View {
 
     private var imageCard: some View {
         ZStack {
-            if let nsImage = loadedImageThumb ?? AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storagePath) {
+            if let nsImage = loadedImageThumb ?? AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storagePath, maxPixelSize: 1200) {
                 Image(nsImage: nsImage)
                     .resizable()
+                    .interpolation(.high)
                     .aspectRatio(contentMode: .fill)
                     .frame(maxWidth: 250, maxHeight: 190)
                     .clipped()
@@ -389,9 +454,9 @@ private struct AttachmentChipRow: View {
             }
         }
         .onAppear {
-            if loadedImageThumb == nil && AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storagePath) == nil {
+            if loadedImageThumb == nil && AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storagePath, maxPixelSize: 1200) == nil {
                 Task { @MainActor in
-                    loadedImageThumb = await AttachmentMediaHelper.shared.loadImageThumbnail(path: attachment.storagePath)
+                    loadedImageThumb = await AttachmentMediaHelper.shared.loadImageThumbnail(path: attachment.storagePath, maxPixelSize: 1200)
                 }
             }
         }
@@ -480,5 +545,65 @@ private struct AttachmentChipRow: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(AppTheme.hairline.opacity(0.35), lineWidth: 0.5)
         )
+    }
+}
+
+private struct WebSourcesStripView: View {
+    let sources: [WebSearchResultItem]
+
+    @State private var isExpanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Button(action: {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    isExpanded.toggle()
+                }
+            }) {
+                HStack(spacing: 5) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color.accentColor)
+                    Text("\(sources.count) Web Source\(sources.count == 1 ? "" : "s")")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .buttonStyle(PlainButtonStyle())
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(sources.enumerated()), id: \.element.id) { idx, item in
+                        Button(action: {
+                            if let url = URL(string: item.url) {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }) {
+                            HStack(spacing: 5) {
+                                Text("[\(idx + 1)]")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(Color.accentColor)
+                                Text(item.title)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(Color.accentColor)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                        .help(item.url)
+                    }
+                }
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(NSColor.controlBackgroundColor).opacity(0.55))
+                )
+            }
+        }
+        .padding(.top, 2)
     }
 }

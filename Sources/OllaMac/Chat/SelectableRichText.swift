@@ -112,7 +112,11 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
         textView.onDidResignFocus = { [weak coordinator = context.coordinator] in
             coordinator?.clearSelectionNotification()
         }
+        textView.frame = CGRect(origin: .zero, size: targetSize)
         textView.textStorage?.setAttributedString(attributedString)
+        if let tc = textView.textContainer {
+            textView.layoutManager?.ensureLayout(for: tc)
+        }
         context.coordinator.lastCacheKey = cacheKey
         context.coordinator.lastContainerWidth = targetSize.width
         return textView
@@ -123,8 +127,10 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
         nsView.onQuoteSelection = onQuoteSelection
 
         var didChange = false
-        if abs(context.coordinator.lastContainerWidth - targetSize.width) > 0.5 {
+        if abs(context.coordinator.lastContainerWidth - targetSize.width) > 0.5
+            || abs(nsView.frame.height - targetSize.height) > 0.5 {
             nsView.textContainer?.containerSize = NSSize(width: targetSize.width, height: .greatestFiniteMagnitude)
+            nsView.setFrameSize(targetSize)
             context.coordinator.lastContainerWidth = targetSize.width
             didChange = true
         }
@@ -132,6 +138,7 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
         if context.coordinator.lastCacheKey != cacheKey, let storage = nsView.textStorage {
             let currentRange = nsView.selectedRange()
             storage.setAttributedString(attributedString)
+            nsView.setFrameSize(targetSize)
             let clampedLoc = min(currentRange.location, storage.length)
             let clampedLen = min(currentRange.length, max(0, storage.length - clampedLoc))
             if currentRange.length > 0 && clampedLen > 0 {
@@ -142,6 +149,9 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
         }
 
         if didChange {
+            if let tc = nsView.textContainer {
+                nsView.layoutManager?.ensureLayout(for: tc)
+            }
             nsView.needsDisplay = true
         }
     }

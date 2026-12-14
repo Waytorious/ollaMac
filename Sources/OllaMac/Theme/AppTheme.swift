@@ -30,6 +30,35 @@ enum AppTheme {
         }
     )
 
+    /// Signature smooth vertical blue gradient: earlier visible messages higher up
+    /// carry a slightly brighter luminous sky-blue tint, transitioning down into
+    /// deep rich azure toward the newest messages at the bottom.
+    static func outgoingBubbleGradient(depthFromBottom: Int) -> LinearGradient {
+        let clampedDepth = min(14, max(0, depthFromBottom))
+        let lift = Double(clampedDepth) / 14.0
+        let topColor = Color(
+            NSColor(name: nil) { appearance in
+                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let r = (isDark ? 0.14 : 0.10) + 0.16 * lift
+                let g = (isDark ? 0.59 : 0.56) + 0.21 * lift
+                return NSColor(srgbRed: r, green: g, blue: 1.0, alpha: 1.0)
+            }
+        )
+        let bottomColor = Color(
+            NSColor(name: nil) { appearance in
+                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let r = (isDark ? 0.04 : 0.00) + 0.10 * lift
+                let g = (isDark ? 0.48 : 0.44) + 0.20 * lift
+                return NSColor(srgbRed: r, green: g, blue: 0.99, alpha: 1.0)
+            }
+        )
+        return LinearGradient(
+            gradient: Gradient(colors: [topColor, bottomColor]),
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
     static let incomingBubble = Color(
         NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {

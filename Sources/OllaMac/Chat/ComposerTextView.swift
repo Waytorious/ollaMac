@@ -47,12 +47,22 @@ struct ComposerTextView: NSViewRepresentable {
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
         textView.placeholderString = placeholder
+        textView.onLayoutWidthChanged = { [weak coordinator = context.coordinator, weak textView] in
+            guard let textView else { return }
+            coordinator?.recalculateHeight(textView: textView)
+        }
 
         scrollView.documentView = textView
         context.coordinator.observeFocus(textView: textView)
-        context.coordinator.recalculateHeight(textView: textView)
+        if text.isEmpty {
+            DispatchQueue.main.async {
+                if abs(self.dynamicHeight - 28) > 0.5 {
+                    self.dynamicHeight = 28
+                }
+            }
+        }
         return scrollView
     }
 
@@ -135,15 +145,32 @@ struct ComposerTextView: NSViewRepresentable {
         }
 
         func recalculateHeight(textView: NSTextView) {
-            guard let layoutManager = textView.layoutManager,
-                  let textContainer = textView.textContainer else {
+            let minSingleLineHeight: CGFloat = 28
+            if textView.string.isEmpty {
+                if abs(minSingleLineHeight - dynamicHeight) > 0.5 {
+                    DispatchQueue.main.async {
+                        self.dynamicHeight = minSingleLineHeight
+                    }
+                }
                 return
             }
+
+            guard let layoutManager = textView.layoutManager,
+                  let textContainer = textView.textContainer,
+                  textView.bounds.width > 40 else {
+                return
+            }
+
+            let containerWidth = max(40, textView.bounds.width - textView.textContainerInset.width * 2.0)
+            if abs(textContainer.containerSize.width - containerWidth) > 1.0 {
+                textContainer.containerSize = NSSize(width: containerWidth, height: CGFloat.greatestFiniteMagnitude)
+            }
+
             layoutManager.ensureLayout(for: textContainer)
             let usedRect = layoutManager.usedRect(for: textContainer)
             let inset = textView.textContainerInset
             let measured = ceil(usedRect.height + inset.height * 2.0)
-            let clamped = min(130, max(28, measured))
+            let clamped = min(130, max(minSingleLineHeight, measured))
             if abs(clamped - dynamicHeight) > 0.5 {
                 DispatchQueue.main.async {
                     self.dynamicHeight = clamped
@@ -155,11 +182,22 @@ struct ComposerTextView: NSViewRepresentable {
 
 private final class OllaComposerNSTextView: NSTextView {
     weak var coordinator: ComposerTextView.Coordinator?
+    var onLayoutWidthChanged: (() -> Void)?
+    private var lastLayoutWidth: CGFloat = 0
+
     var placeholderString: String = "" {
         didSet {
             if oldValue != placeholderString {
                 needsDisplay = true
             }
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if abs(newSize.width - lastLayoutWidth) > 2.0 {
+            lastLayoutWidth = newSize.width
+            onLayoutWidthChanged?()
         }
     }
 
@@ -182,8 +220,10 @@ private final class OllaComposerNSTextView: NSTextView {
             coordinator?.onPasteFileURLs(urls)
             return
         }
-        if let tiffData = pb.data(forType: .tiff) ?? pb.data(forType: .png) {
-            coordinator?.onPasteImageData(tiffData)
+        let pngType = NSPasteboard.PasteboardType("public.png")
+        let jpegType = NSPasteboard.PasteboardType("public.jpeg")
+        if let imgData = pb.data(forType: pngType) ?? pb.data(forType: jpegType) ?? pb.data(forType: .tiff) ?? pb.data(forType: .png) {
+            coordinator?.onPasteImageData(imgData)
             return
         }
         super.paste(sender)

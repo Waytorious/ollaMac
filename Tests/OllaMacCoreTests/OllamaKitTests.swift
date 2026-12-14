@@ -537,6 +537,132 @@ struct OllamaKitTests {
         #expect(messagesBackOnA.last?.content == "Alpha Omega")
     }
 
+    @Test func visualMarkdownAndHtmlExportPreservesBubbles() async throws {
+        let store = try ChatStore(path: ":memory:")
+        let conv = ConversationRecord(id: "conv-vis", title: "Visual Chat", modelName: "gemma4:12b", createdAt: 1000, updatedAt: 2000)
+        try store.upsertConversation(conv)
+        try store.insertMessage(MessageRecord(
+            id: "u-vis",
+            conversationId: "conv-vis",
+            role: "user",
+            content: "Compare Swift actors and GCD.",
+            modelName: "gemma4:12b",
+            replyToMessageId: "a-prev",
+            replyQuote: "Earlier point",
+            createdAt: 1100,
+            sequence: 1
+        ))
+        try store.insertMessage(MessageRecord(
+            id: "a-vis",
+            conversationId: "conv-vis",
+            role: "assistant",
+            content: "Actors isolate mutable state cleanly.",
+            thinking: "Verify Swift 6 isolation semantics.",
+            modelName: "gemma4:12b",
+            createdAt: 1200,
+            sequence: 2
+        ))
+
+        let (visualMd, htmlDoc) = await MainActor.run {
+            let controller = ChatController(store: store)
+            return (
+                controller.exportConversationVisualMarkdown(id: "conv-vis"),
+                controller.exportConversationHTML(id: "conv-vis")
+            )
+        }
+
+        let md = try #require(visualMd)
+        #expect(md.contains("# Visual Chat"))
+        #expect(md.contains("#007AFF"))
+        #expect(md.contains("#E9E9EB"))
+        #expect(md.contains("justify-content: flex-end"))
+        #expect(md.contains("justify-content: flex-start"))
+        #expect(md.contains("gemma4:12b"))
+        #expect(md.contains("Earlier point"))
+        #expect(md.contains("Thought Process"))
+
+        let html = try #require(htmlDoc)
+        #expect(html.contains("<html"))
+        #expect(html.contains("#007AFF"))
+        #expect(html.contains("#E9E9EB"))
+        #expect(html.contains("Actors isolate mutable state cleanly."))
+    }
+
+    @Test func oversizedAttachmentRejectedAndPerConversationDraftsIsolated() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let tinyLimitProcessor = AttachmentProcessor(
+            storageDirectory: tempDir.appendingPathComponent("store", isDirectory: true),
+            maxDocumentBytes: 10
+        )
+        let bigTextURL = tempDir.appendingPathComponent("notes.txt")
+        try Data("This file definitely exceeds ten bytes.".utf8).write(to: bigTextURL)
+
+        var caughtTooLarge = false
+        do {
+            _ = try await tinyLimitProcessor.process(url: bigTextURL)
+        } catch AttachmentError.fileTooLarge(let name, _, _) {
+            caughtTooLarge = (name == "notes.txt")
+        }
+        #expect(caughtTooLarge)
+
+        let store = try ChatStore(path: ":memory:")
+        let suiteName = "ollamac.test.\(UUID().uuidString)"
+        let (draftA, draftB, webA, webB) = await MainActor.run {
+            let defaults = UserDefaults(suiteName: suiteName)!
+            let settingsStore = OllamaSettingsStore(defaults: defaults)
+            let ctrl = ChatController(store: store, settingsStore: settingsStore)
+            let a = ctrl.createNewConversation(modelName: "qwen3")
+            let b = ctrl.createNewConversation(modelName: "gemma4")
+            ctrl.setDraftText("Draft for A", for: a.id)
+            ctrl.setDraftText("Draft for B", for: b.id)
+            ctrl.setWebAccessEnabled(true, for: a.id)
+            ctrl.setWebAccessEnabled(false, for: b.id)
+            return (
+                ctrl.draftText(for: a.id),
+                ctrl.draftText(for: b.id),
+                ctrl.isWebAccessEnabled(for: a.id),
+                ctrl.isWebAccessEnabled(for: b.id)
+            )
+        }
+        #expect(draftA == "Draft for A")
+        #expect(draftB == "Draft for B")
+        #expect(webA == true)
+        #expect(webB == false)
+    }
+
+    @Test func webSearchParsersAndQueryHelpers() {
+        let sampleRSS = """
+        <?xml version="1.0" encoding="utf-8" ?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Apple announces &amp; releases update</title>
+            <link>https://example.com/news</link>
+            <description>Summary with &lt;b&gt;bold&lt;/b&gt; text.</description>
+          </item>
+        </channel></rss>
+        """
+        let rssItems = OllamaWebSearch.parseRSSItems(data: Data(sampleRSS.utf8))
+        #expect(rssItems.count == 1)
+        #expect(rssItems[0].title == "Apple announces & releases update")
+        #expect(rssItems[0].url == "https://example.com/news")
+        #expect(rssItems[0].snippet == "Summary with bold text.")
+
+        let sampleWiki = """
+        {"query":{"search":[{"title":"iPhone 18 Pro","snippet":"The <span class=\\"searchmatch\\">iPhone</span> 18 Pro is a smartphone."}]}}
+        """
+        let wikiItems = OllamaWebSearch.parseWikipediaSearchJSON(Data(sampleWiki.utf8))
+        #expect(wikiItems.count == 1)
+        #expect(wikiItems[0].title == "iPhone 18 Pro")
+        #expect(wikiItems[0].snippet == "The iPhone 18 Pro is a smartphone.")
+
+        let derived = OllamaWebSearch.deriveSearchQuery(from: "and the price?", recentUserMessages: ["Tell me about iPhone 18 Pro"])
+        #expect(derived.contains("iPhone 18 Pro"))
+        #expect(OllamaWebSearch.shouldSearchWeb(for: "hi") == false)
+        #expect(OllamaWebSearch.shouldSearchWeb(for: "Check https://ollama.com please") == true)
+    }
+
     // MARK: - Test Fixtures
 
     private func makeTempDir() throws -> URL {

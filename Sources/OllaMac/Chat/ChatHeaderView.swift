@@ -86,6 +86,24 @@ struct ModelPickerToolbarView: View {
                 streamingState: chatController.streamingState(for: chatController.selectedConversationId)
             )
             .id(chatController.selectedConversationId ?? "none")
+
+            if let convId = chatController.selectedConversationId,
+               let conv = chatController.conversations.first(where: { $0.id == convId }) {
+                Button(action: {
+                    chatController.togglePin(id: convId)
+                }) {
+                    Image(systemName: conv.pinned ? "pin.fill" : "pin")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(conv.pinned ? Color.accentColor : Color(NSColor.secondaryLabelColor))
+                        .frame(width: 24, height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(conv.pinned ? Color.accentColor.opacity(0.12) : Color(NSColor.labelColor).opacity(0.04))
+                        )
+                }
+                .buttonStyle(PlainButtonStyle())
+                .help(conv.pinned ? "Unpin Chat (⇧⌘P)" : "Pin Chat (⇧⌘P)")
+            }
         }
         .fixedSize()
     }
@@ -135,13 +153,24 @@ struct ModelPickerToolbarView: View {
 private struct ModelLoadingIndicatorView: View {
     @ObservedObject var streamingState: StreamingSessionState
 
+    private var statusText: String {
+        switch streamingState.phase {
+        case .searchingWeb:
+            return "Searching the web…"
+        case .loadingModel:
+            return "Loading model…"
+        case .generating:
+            return "Thinking…"
+        }
+    }
+
     var body: some View {
         if streamingState.isWaitingForFirstToken {
             HStack(spacing: 5) {
                 ProgressView()
                     .scaleEffect(0.55)
                     .frame(width: 14, height: 14)
-                Text("Loading model…")
+                Text(statusText)
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
             }

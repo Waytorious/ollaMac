@@ -21,6 +21,7 @@ struct MarkdownBlocksView: View {
     let blocks: [MarkdownBlock]
     let maxContentWidth: CGFloat
     let isStreaming: Bool
+    let hideThinkingByDefault: Bool
     let onQuoteSelection: ((String) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -31,8 +32,10 @@ struct MarkdownBlocksView: View {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(blocks) { block in
                     StreamingMarkdownBlockItemView(
+                        messageId: messageId,
                         block: block,
-                        isBlockStreaming: !block.isClosed
+                        isBlockStreaming: !block.isClosed,
+                        hideThinkingByDefault: hideThinkingByDefault
                     )
                 }
             }
@@ -52,7 +55,12 @@ struct MarkdownBlocksView: View {
                         )
 
                     case .block(let block):
-                        SpecialMarkdownBlockView(block: block, isBlockStreaming: false)
+                        SpecialMarkdownBlockView(
+                            messageId: messageId,
+                            block: block,
+                            isBlockStreaming: false,
+                            hideThinkingByDefault: hideThinkingByDefault
+                        )
                     }
                 }
             }
@@ -84,21 +92,26 @@ struct MarkdownBlocksView: View {
     }
 }
 
-/// Lightweight pure-SwiftUI block renderer used only during active 120Hz streaming
-/// (avoids spawning or mutating AppKit NSTextView instances on every token).
+/// Real-time formatted pure-SwiftUI block renderer used during streaming so
+/// bold, italic, code, inline math, lists, headings, and links render live per token.
 private struct StreamingMarkdownBlockItemView: View {
+    let messageId: String
     let block: MarkdownBlock
     let isBlockStreaming: Bool
+    let hideThinkingByDefault: Bool
 
     var body: some View {
         switch block.kind {
         case .thinking, .mathBlock, .codeBlock, .horizontalRule:
-            SpecialMarkdownBlockView(block: block, isBlockStreaming: isBlockStreaming)
+            SpecialMarkdownBlockView(
+                messageId: messageId,
+                block: block,
+                isBlockStreaming: isBlockStreaming,
+                hideThinkingByDefault: hideThinkingByDefault
+            )
 
         case .heading:
-            Text(block.text)
-                .font(.system(size: headingSize, weight: .bold))
-                .foregroundColor(Color(NSColor.labelColor))
+            InlineRichTextBuilder.buildSwiftUIText(block.text, size: headingSize, isBold: true)
                 .fixedSize(horizontal: false, vertical: true)
 
         case .blockquote:
@@ -106,17 +119,46 @@ private struct StreamingMarkdownBlockItemView: View {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(Color.accentColor.opacity(0.75))
                     .frame(width: 3)
-                Text(block.text)
-                    .font(.system(size: 13.5))
-                    .foregroundColor(Color(NSColor.secondaryLabelColor))
-                    .fixedSize(horizontal: false, vertical: true)
+                InlineRichTextBuilder.buildSwiftUIText(
+                    block.text,
+                    size: 13.5,
+                    isItalic: true,
+                    color: .secondaryLabelColor
+                )
+                .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.vertical, 2)
 
-        case .bulletList, .orderedList, .paragraph:
-            Text(block.text)
-                .font(.system(size: 13.5))
-                .foregroundColor(Color(NSColor.labelColor))
+        case .bulletList:
+            let items = InlineRichTextBuilder.extractBulletItems(from: block.text)
+            VStack(alignment: .leading, spacing: 3.5) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("•")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundColor(Color(NSColor.labelColor).opacity(0.75))
+                        InlineRichTextBuilder.buildSwiftUIText(item, size: 13.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+        case .orderedList:
+            let pairs = InlineRichTextBuilder.extractOrderedItems(from: block.text)
+            VStack(alignment: .leading, spacing: 3.5) {
+                ForEach(Array(pairs.enumerated()), id: \.offset) { _, pair in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(pair.prefix)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(Color(NSColor.labelColor).opacity(0.78))
+                        InlineRichTextBuilder.buildSwiftUIText(pair.body, size: 13.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+        case .paragraph:
+            InlineRichTextBuilder.buildSwiftUIText(block.text, size: 13.5)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -132,13 +174,20 @@ private struct StreamingMarkdownBlockItemView: View {
 }
 
 private struct SpecialMarkdownBlockView: View {
+    let messageId: String
     let block: MarkdownBlock
     let isBlockStreaming: Bool
+    let hideThinkingByDefault: Bool
 
     var body: some View {
         switch block.kind {
         case .thinking:
-            ThinkingBlockView(text: block.text, isStreaming: isBlockStreaming)
+            ThinkingBlockView(
+                stateKey: "\(messageId)-\(block.id)",
+                text: block.text,
+                isStreaming: isBlockStreaming,
+                hideByDefault: hideThinkingByDefault
+            )
         case .mathBlock:
             DisplayMathBlockView(latex: block.text)
         case .codeBlock:
@@ -209,21 +258,38 @@ private struct CodeBlockView: View {
     }
 }
 
+@MainActor
+private final class ThinkingExpansionStore {
+    static let shared = ThinkingExpansionStore()
+    var manualStates: [String: Bool] = [:]
+}
+
 private struct ThinkingBlockView: View {
+    let stateKey: String
     let text: String
     let isStreaming: Bool
+    let hideByDefault: Bool
 
-    @State private var isExpanded: Bool = false
+    @State private var manualOverride: Bool? = nil
+
+    private var effectiveExpanded: Bool {
+        if let manual = manualOverride ?? ThinkingExpansionStore.shared.manualStates[stateKey] {
+            return manual
+        }
+        return isStreaming && !hideByDefault
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button(action: {
                 withAnimation(.easeInOut(duration: 0.15)) {
-                    isExpanded.toggle()
+                    let next = !effectiveExpanded
+                    manualOverride = next
+                    ThinkingExpansionStore.shared.manualStates[stateKey] = next
                 }
             }) {
                 HStack(spacing: 6) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    Image(systemName: effectiveExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(.secondary)
                     Image(systemName: "sparkles")
@@ -232,13 +298,18 @@ private struct ThinkingBlockView: View {
                     Text(isStreaming ? "Thinking…" : "Thought Process")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(.secondary)
+                    if isStreaming && !effectiveExpanded {
+                        ProgressView()
+                            .scaleEffect(0.42)
+                            .frame(width: 12, height: 12)
+                    }
                     Spacer()
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(PlainButtonStyle())
 
-            if isExpanded || isStreaming {
+            if effectiveExpanded {
                 Text(text)
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)

@@ -3,11 +3,18 @@ import OllamaKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum DroppedChatItem: Equatable {
+    case fileURL(URL, deleteTempOnFinish: Bool)
+    case imageData(Data, filename: String)
+    case textSnippet(String)
+    case unsupportedNotice(String)
+}
+
 struct ComposerView: View {
     @ObservedObject var chatController: ChatController
     @Binding var replyTarget: ReplyTarget?
     @Binding var editingMessage: MessageRecord?
-    @Binding var pendingDroppedURLs: [URL]
+    @Binding var pendingDroppedItems: [DroppedChatItem]
     let onNotice: (String) -> Void
     let onSendMessage: (String, [PreparedAttachment]) -> Void
     let onSubmitEdit: (MessageRecord, String) -> Void
@@ -16,6 +23,7 @@ struct ComposerView: View {
     @State private var draftText: String = ""
     @State private var stagedAttachments: [PreparedAttachment] = []
     @State private var editorHeight: CGFloat = 28
+    @State private var loadedConversationId: String? = nil
 
     private var activeModel: OllamaModelInfo? {
         chatController.selectedModel
@@ -181,16 +189,41 @@ struct ComposerView: View {
                     entries: attachMenuEntries
                 ) {
                     Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 25))
+                        .font(.system(size: 24))
                         .foregroundColor(
                             (chatController.selectedModelName.isEmpty || editingMessage != nil)
                                 ? Color(NSColor.tertiaryLabelColor)
                                 : Color(NSColor.secondaryLabelColor)
                         )
-                        .frame(width: 30, height: 34)
+                        .frame(width: 28, height: 34)
                         .contentShape(Rectangle())
                 }
                 .help("Attach Photos, Videos, or Files")
+
+                let webEnabled = chatController.isWebAccessEnabledForSelectedConversation
+                Button(action: {
+                    chatController.toggleWebAccessForSelectedConversation()
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 13.5, weight: webEnabled ? .semibold : .regular))
+                    }
+                    .foregroundColor(webEnabled ? Color.accentColor : Color(NSColor.secondaryLabelColor))
+                    .frame(width: 28, height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .fill(webEnabled ? Color.accentColor.opacity(0.14) : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .stroke(webEnabled ? Color.accentColor.opacity(0.45) : AppTheme.hairline.opacity(0.4), lineWidth: 0.75)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainButtonStyle())
+                .disabled(chatController.selectedModelName.isEmpty || editingMessage != nil)
+                .help(webEnabled ? "Web Access On (click to turn off · ⇧⌘W)" : "Web Access Off (click to enable live web search · ⇧⌘W)")
+                .padding(.bottom, 2)
 
                 ComposerTextView(
                     text: $draftText,
@@ -203,7 +236,7 @@ struct ComposerView: View {
                     onPasteImageData: handlePastedImageData
                 )
                 .frame(height: editorHeight)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 3)
                 .background(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -245,16 +278,50 @@ struct ComposerView: View {
                 .frame(height: 0.5),
             alignment: .top
         )
+        .onAppear {
+            syncComposerState(to: chatController.selectedConversationId)
+        }
+        .onChange(of: chatController.selectedConversationId) { newId in
+            syncComposerState(to: newId)
+        }
+        .onChange(of: draftText) { newValue in
+            if editingMessage == nil, let convId = chatController.selectedConversationId {
+                chatController.setDraftText(newValue, for: convId)
+            }
+        }
+        .onChange(of: stagedAttachments) { newAttachments in
+            if editingMessage == nil, let convId = chatController.selectedConversationId {
+                chatController.setStagedAttachments(newAttachments, for: convId)
+            }
+        }
         .onChange(of: editingMessage?.id) { newId in
             if newId != nil, let edit = editingMessage {
                 draftText = edit.content
+            } else if let convId = chatController.selectedConversationId {
+                draftText = chatController.draftText(for: convId)
             }
         }
-        .onChange(of: pendingDroppedURLs) { urls in
-            guard !urls.isEmpty else { return }
-            let incoming = urls
-            pendingDroppedURLs = []
-            handleIncomingURLs(incoming)
+        .onChange(of: pendingDroppedItems) { items in
+            guard !items.isEmpty else { return }
+            let incoming = items
+            pendingDroppedItems = []
+            handleDroppedItems(incoming)
+        }
+    }
+
+    private func syncComposerState(to newConversationId: String?) {
+        guard loadedConversationId != newConversationId else { return }
+        if editingMessage == nil, let oldId = loadedConversationId {
+            chatController.setDraftText(draftText, for: oldId)
+            chatController.setStagedAttachments(stagedAttachments, for: oldId)
+        }
+        loadedConversationId = newConversationId
+        if editingMessage == nil {
+            draftText = chatController.draftText(for: newConversationId)
+            stagedAttachments = chatController.stagedAttachments(for: newConversationId)
+        }
+        if draftText.isEmpty {
+            editorHeight = 28
         }
     }
 
@@ -272,6 +339,10 @@ struct ComposerView: View {
         let attachments = stagedAttachments
         draftText = ""
         stagedAttachments = []
+        if let convId = chatController.selectedConversationId {
+            chatController.setDraftText("", for: convId)
+            chatController.setStagedAttachments([], for: convId)
+        }
         onSendMessage(text, attachments)
     }
 
@@ -284,41 +355,79 @@ struct ComposerView: View {
         }
     }
 
-    private func handleIncomingURLs(_ urls: [URL]) {
+    private func handleDroppedItems(_ items: [DroppedChatItem]) {
         Task { @MainActor in
-            for url in urls {
-                guard let kind = AttachmentProcessor.classify(url: url) else {
-                    onNotice("Unsupported file type: \(url.lastPathComponent).")
-                    continue
-                }
-                if let model = chatController.selectedModel,
-                   case .unsupported(let reason) = model.supportStatus(for: kind) {
-                    onNotice(reason)
-                    continue
-                }
-                do {
-                    let prepared = try await chatController.attachmentProcessor.process(url: url)
-                    stagedAttachments.append(prepared)
-                } catch {
-                    onNotice(error.localizedDescription)
+            for item in items {
+                switch item {
+                case .fileURL(let url, let deleteTempOnFinish):
+                    await processIncomingURL(url, deleteWhenFinished: deleteTempOnFinish)
+                case .imageData(let data, let filename):
+                    await processIncomingImageData(data, filename: filename)
+                case .textSnippet(let snippet):
+                    let trimmed = snippet.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    if draftText.isEmpty {
+                        draftText = trimmed
+                    } else if draftText.hasSuffix(" ") || draftText.hasSuffix("\n") {
+                        draftText += trimmed
+                    } else {
+                        draftText += "\n" + trimmed
+                    }
+                case .unsupportedNotice(let msg):
+                    onNotice(msg)
                 }
             }
         }
     }
 
+    private func handleIncomingURLs(_ urls: [URL]) {
+        Task { @MainActor in
+            for url in urls {
+                await processIncomingURL(url, deleteWhenFinished: false)
+            }
+        }
+    }
+
+    private func processIncomingURL(_ url: URL, deleteWhenFinished: Bool) async {
+        defer {
+            if deleteWhenFinished {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        guard let kind = AttachmentProcessor.classify(url: url) else {
+            onNotice("Unsupported file type: \(url.lastPathComponent).")
+            return
+        }
+        if let model = chatController.selectedModel,
+           case .unsupported(let reason) = model.supportStatus(for: kind) {
+            onNotice(reason)
+            return
+        }
+        do {
+            let prepared = try await chatController.attachmentProcessor.process(url: url)
+            stagedAttachments.append(prepared)
+        } catch {
+            onNotice(error.localizedDescription)
+        }
+    }
+
     private func handlePastedImageData(_ data: Data) {
         Task { @MainActor in
-            if let model = chatController.selectedModel,
-               case .unsupported(let reason) = model.supportStatus(for: .image) {
-                onNotice(reason)
-                return
-            }
-            do {
-                let prepared = try await chatController.attachmentProcessor.processImageData(data)
-                stagedAttachments.append(prepared)
-            } catch {
-                onNotice(error.localizedDescription)
-            }
+            await processIncomingImageData(data, filename: "Clipboard.png")
+        }
+    }
+
+    private func processIncomingImageData(_ data: Data, filename: String) async {
+        if let model = chatController.selectedModel,
+           case .unsupported(let reason) = model.supportStatus(for: .image) {
+            onNotice(reason)
+            return
+        }
+        do {
+            let prepared = try await chatController.attachmentProcessor.processImageData(data, filename: filename)
+            stagedAttachments.append(prepared)
+        } catch {
+            onNotice(error.localizedDescription)
         }
     }
 
@@ -375,9 +484,10 @@ private struct StagedAttachmentChip: View {
         HStack(spacing: 6) {
             if attachment.kind == .image {
                 Group {
-                    if let img = thumbImage ?? AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storageURL.path) {
+                    if let img = thumbImage ?? AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storageURL.path, maxPixelSize: 128) {
                         Image(nsImage: img)
                             .resizable()
+                            .interpolation(.high)
                             .aspectRatio(contentMode: .fill)
                             .frame(width: 24, height: 24)
                             .clipped()
@@ -389,9 +499,9 @@ private struct StagedAttachmentChip: View {
                     }
                 }
                 .onAppear {
-                    if thumbImage == nil && AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storageURL.path) == nil {
+                    if thumbImage == nil && AttachmentMediaHelper.shared.cachedImageThumbnail(for: attachment.storageURL.path, maxPixelSize: 128) == nil {
                         Task { @MainActor in
-                            thumbImage = await AttachmentMediaHelper.shared.loadImageThumbnail(path: attachment.storageURL.path, maxPixelSize: 96)
+                            thumbImage = await AttachmentMediaHelper.shared.loadImageThumbnail(path: attachment.storageURL.path, maxPixelSize: 128)
                         }
                     }
                 }

@@ -222,6 +222,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         chatController.stopGenerating()
     }
 
+    @objc private func togglePinAction(_ sender: Any?) {
+        guard let convId = chatController.selectedConversationId else { return }
+        chatController.togglePin(id: convId)
+    }
+
+    @objc private func toggleWebAccessAction(_ sender: Any?) {
+        chatController.toggleWebAccessForSelectedConversation()
+    }
+
     @objc private func refreshModelsAction(_ sender: Any?) {
         Task { @MainActor in
             await chatController.refreshModels()
@@ -278,7 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let newChatItem = NSMenuItem(title: "New Chat", action: #selector(newChatAction(_:)), keyEquivalent: "n")
         newChatItem.target = self
         fileMenu.addItem(newChatItem)
-        let exportItem = NSMenuItem(title: "Export Chat as Markdown…", action: #selector(exportChatAction(_:)), keyEquivalent: "E")
+        let exportItem = NSMenuItem(title: "Export Chat…", action: #selector(exportChatAction(_:)), keyEquivalent: "E")
         exportItem.keyEquivalentModifierMask = [.command, .shift]
         exportItem.target = self
         fileMenu.addItem(exportItem)
@@ -350,6 +359,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let chatMenuItem = NSMenuItem()
         mainMenu.addItem(chatMenuItem)
         let chatMenu = NSMenu(title: "Chat")
+        let pinItem = NSMenuItem(title: "Pin Conversation", action: #selector(togglePinAction(_:)), keyEquivalent: "P")
+        pinItem.keyEquivalentModifierMask = [.command, .shift]
+        pinItem.target = self
+        chatMenu.addItem(pinItem)
+        let webItem = NSMenuItem(title: "Toggle Web Access", action: #selector(toggleWebAccessAction(_:)), keyEquivalent: "W")
+        webItem.keyEquivalentModifierMask = [.command, .shift]
+        webItem.target = self
+        chatMenu.addItem(webItem)
+        chatMenu.addItem(NSMenuItem.separator())
         let stopItem = NSMenuItem(title: "Stop Generating", action: #selector(stopGeneratingAction(_:)), keyEquivalent: ".")
         stopItem.target = self
         chatMenu.addItem(stopItem)

@@ -92,12 +92,21 @@ public struct ModelPullState: Equatable, Sendable {
     }
 }
 
+public enum StreamingPhase: Equatable, Sendable {
+    case loadingModel
+    case searchingWeb
+    case generating
+}
+
 @MainActor
 public final class StreamingSessionState: ObservableObject {
     @Published public var messageId: String?
     @Published public var blocks: [MarkdownBlock] = []
     @Published public var thinking: String = ""
     @Published public var isWaitingForFirstToken: Bool = false
+    @Published public var phase: StreamingPhase = .loadingModel
+    @Published public var activeModelName: String = ""
+    @Published public var webSources: [WebSearchResultItem] = []
 
     public init() {}
 }
@@ -153,6 +162,8 @@ public final class ChatController: ObservableObject {
 
     @Published public private(set) var pullState: ModelPullState?
     @Published public var lastError: String?
+    @Published public private(set) var webAccessOverrides: [String: Bool] = [:]
+    @Published public private(set) var webSourcesByMessageId: [String: [WebSearchResultItem]] = [:]
 
     public let store: ChatStore
     public private(set) var client: OllamaClient
@@ -161,6 +172,9 @@ public final class ChatController: ObservableObject {
 
     private var generationTasks: [String: Task<Void, Never>] = [:]
     private var generationRunIds: [String: UUID] = [:]
+    private var draftsByConversationId: [String: String] = [:]
+    private var stagedAttachmentsByConversationId: [String: [PreparedAttachment]] = [:]
+    private var replyTargetsByConversationId: [String: ReplyTarget] = [:]
     private var pullTask: Task<Void, Never>?
 
     public init(
@@ -225,7 +239,9 @@ public final class ChatController: ObservableObject {
         settingsStore.defaultModelName = modelName
         if let convId = selectedConversationId {
             try? store.updateConversation(id: convId, modelName: modelName, updatedAt: 0)
-            reloadConversationsFromStore()
+            if let updated = try? store.listConversations() {
+                conversations = updated
+            }
         }
     }
 
@@ -401,6 +417,74 @@ public final class ChatController: ObservableObject {
         }
     }
 
+    public func isWebAccessEnabled(for conversationId: String?) -> Bool {
+        if let conversationId, let override = webAccessOverrides[conversationId] {
+            return override
+        }
+        return settingsStore.generation.webAccessDefaultEnabled
+    }
+
+    public var isWebAccessEnabledForSelectedConversation: Bool {
+        isWebAccessEnabled(for: selectedConversationId)
+    }
+
+    public func setWebAccessEnabled(_ enabled: Bool, for conversationId: String?) {
+        guard let conversationId else {
+            settingsStore.generation.webAccessDefaultEnabled = enabled
+            return
+        }
+        webAccessOverrides[conversationId] = enabled
+    }
+
+    public func toggleWebAccessForSelectedConversation() {
+        let next = !isWebAccessEnabledForSelectedConversation
+        setWebAccessEnabled(next, for: selectedConversationId)
+    }
+
+    // MARK: - Per-Conversation Composer Drafts
+
+    public func draftText(for conversationId: String?) -> String {
+        guard let conversationId else { return "" }
+        return draftsByConversationId[conversationId] ?? ""
+    }
+
+    public func setDraftText(_ text: String, for conversationId: String?) {
+        guard let conversationId else { return }
+        if text.isEmpty {
+            draftsByConversationId.removeValue(forKey: conversationId)
+        } else {
+            draftsByConversationId[conversationId] = text
+        }
+    }
+
+    public func stagedAttachments(for conversationId: String?) -> [PreparedAttachment] {
+        guard let conversationId else { return [] }
+        return stagedAttachmentsByConversationId[conversationId] ?? []
+    }
+
+    public func setStagedAttachments(_ attachments: [PreparedAttachment], for conversationId: String?) {
+        guard let conversationId else { return }
+        if attachments.isEmpty {
+            stagedAttachmentsByConversationId.removeValue(forKey: conversationId)
+        } else {
+            stagedAttachmentsByConversationId[conversationId] = attachments
+        }
+    }
+
+    public func replyTarget(for conversationId: String?) -> ReplyTarget? {
+        guard let conversationId else { return nil }
+        return replyTargetsByConversationId[conversationId]
+    }
+
+    public func setReplyTarget(_ target: ReplyTarget?, for conversationId: String?) {
+        guard let conversationId else { return }
+        if let target {
+            replyTargetsByConversationId[conversationId] = target
+        } else {
+            replyTargetsByConversationId.removeValue(forKey: conversationId)
+        }
+    }
+
     public func deleteConversation(id: String) {
         if isGenerating(conversationId: id) {
             stopGenerating(conversationId: id)
@@ -408,6 +492,10 @@ public final class ChatController: ObservableObject {
         streamingStates.removeValue(forKey: id)
         generationRunIds.removeValue(forKey: id)
         generatingConversationIds.remove(id)
+        draftsByConversationId.removeValue(forKey: id)
+        stagedAttachmentsByConversationId.removeValue(forKey: id)
+        replyTargetsByConversationId.removeValue(forKey: id)
+        webAccessOverrides.removeValue(forKey: id)
         do {
             try store.deleteConversation(id: id)
             if selectedConversationId == id {
@@ -480,6 +568,206 @@ public final class ChatController: ObservableObject {
             }
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// Exports the conversation as Markdown with embedded styled HTML chat bubbles preserving
+    /// outgoing blue bubbles, incoming grey bubbles, quoted replies, and collapsible thinking blocks.
+    public func exportConversationVisualMarkdown(id: String) -> String? {
+        guard let docData = buildVisualExportComponents(conversationId: id) else { return nil }
+        var lines: [String] = []
+        lines.append("<!-- OllaMac Visual Markdown Export -->")
+        lines.append("<div style=\"max-width: 760px; margin: 0 auto; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;\">")
+        lines.append("")
+        lines.append("# \(docData.title)")
+        lines.append("")
+        lines.append("<div style=\"color: #8E8E93; font-size: 13px; margin-bottom: 18px;\">\(Self.escapeHTML(docData.subtitle))</div>")
+        lines.append("")
+
+        for msg in docData.messages {
+            let escapedModel = Self.escapeHTML(msg.modelName.isEmpty ? "Assistant" : msg.modelName)
+            let isUser = (msg.role == "user")
+            if isUser {
+                lines.append("<div style=\"display: flex; justify-content: flex-end; margin: 10px 0;\">")
+                lines.append("  <div style=\"max-width: 78%; background: linear-gradient(180deg, #3597FF 0%, #007AFF 100%); color: #FFFFFF; padding: 10px 14px; border-radius: 18px 18px 4px 18px; box-shadow: 0 1px 2px rgba(0,0,0,0.08);\">")
+                if !msg.replyQuote.isEmpty {
+                    lines.append("    <div style=\"border-left: 2.5px solid rgba(255,255,255,0.85); background: rgba(0,0,0,0.14); border-radius: 8px; padding: 5px 8px; margin-bottom: 6px; font-size: 12px;\">\(Self.escapeHTML(msg.replyQuote))</div>")
+                }
+                for att in msg.attachments {
+                    lines.append("    <div style=\"font-size: 12px; opacity: 0.9; margin-bottom: 4px;\">📎 \(Self.escapeHTML(att.filename))</div>")
+                }
+                lines.append("")
+                if !msg.content.isEmpty {
+                    lines.append(msg.content)
+                    lines.append("")
+                }
+                lines.append("  </div>")
+                lines.append("</div>")
+                lines.append("")
+            } else {
+                lines.append("<div style=\"display: flex; justify-content: flex-start; margin: 10px 0;\">")
+                lines.append("  <div style=\"max-width: 82%; background: #E9E9EB; color: #1C1C1E; padding: 10px 14px; border-radius: 18px 18px 18px 4px; box-shadow: 0 1px 2px rgba(0,0,0,0.05);\">")
+                lines.append("    <div style=\"font-size: 11px; font-weight: 600; color: #636366; margin-bottom: 4px;\">\(escapedModel)</div>")
+                if !msg.replyQuote.isEmpty {
+                    lines.append("    <div style=\"border-left: 2.5px solid #007AFF; background: rgba(0,0,0,0.06); border-radius: 8px; padding: 5px 8px; margin-bottom: 6px; font-size: 12px; color: #3A3A3C;\">\(Self.escapeHTML(msg.replyQuote))</div>")
+                }
+                if !msg.thinking.isEmpty {
+                    lines.append("    <details style=\"margin-bottom: 8px; background: rgba(0,0,0,0.045); border-radius: 8px; padding: 6px 10px;\">")
+                    lines.append("      <summary style=\"cursor: pointer; font-size: 12px; font-weight: 600; color: #636366;\">Thought Process</summary>")
+                    lines.append("")
+                    lines.append(msg.thinking)
+                    lines.append("")
+                    lines.append("    </details>")
+                }
+                lines.append("")
+                if !msg.content.isEmpty {
+                    lines.append(msg.content)
+                    lines.append("")
+                }
+                lines.append("  </div>")
+                lines.append("</div>")
+                lines.append("")
+            }
+        }
+
+        lines.append("</div>")
+        return lines.joined(separator: "\n")
+    }
+
+    public func exportConversationHTML(id: String) -> String? {
+        guard let docData = buildVisualExportComponents(conversationId: id) else { return nil }
+        var bodyRows = ""
+        for msg in docData.messages {
+            let isUser = (msg.role == "user")
+            let bubbleClass = isUser ? "msg-row user" : "msg-row assistant"
+            let modelBadge = isUser ? "" : "<div class=\"model-tag\">\(Self.escapeHTML(msg.modelName.isEmpty ? "Assistant" : msg.modelName))</div>"
+            let quoteHTML = msg.replyQuote.isEmpty
+                ? ""
+                : "<div class=\"reply-quote\">\(Self.escapeHTML(msg.replyQuote))</div>"
+            let attHTML = msg.attachments
+                .map { "<div class=\"att-badge\">📎 \(Self.escapeHTML($0.filename))</div>" }
+                .joined()
+            let thinkHTML = msg.thinking.isEmpty
+                ? ""
+                : "<details class=\"thinking\"><summary>Thought Process</summary><pre class=\"think-body\">\(Self.escapeHTML(msg.thinking))</pre></details>"
+            let contentHTML = msg.content.isEmpty
+                ? ""
+                : "<div class=\"content\">\(Self.escapeHTML(msg.content).replacingOccurrences(of: "\n", with: "<br>"))</div>"
+
+            bodyRows += """
+            <div class="\(bubbleClass)">
+              <div class="bubble">
+                \(modelBadge)\(quoteHTML)\(attHTML)\(thinkHTML)\(contentHTML)
+              </div>
+            </div>
+            """
+        }
+
+        return """
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>\(Self.escapeHTML(docData.title))</title>
+        <style>
+          :root { color-scheme: light dark; }
+          body {
+            margin: 0; padding: 28px 18px;
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+            background: #FFFFFF; color: #1C1C1E;
+          }
+          @media (prefers-color-scheme: dark) {
+            body { background: #1C1C1E; color: #F2F2F7; }
+            .assistant .bubble { background: #3A3A3C; color: #F2F2F7; }
+            .model-tag { color: #AEAEB2; }
+            .thinking { background: rgba(255,255,255,0.06); }
+          }
+          .container { max-width: 780px; margin: 0 auto; }
+          h1 { margin: 0 0 4px 0; font-size: 22px; }
+          .subtitle { color: #8E8E93; font-size: 13px; margin-bottom: 22px; }
+          .msg-row { display: flex; margin: 10px 0; }
+          .msg-row.user { justify-content: flex-end; }
+          .msg-row.assistant { justify-content: flex-start; }
+          .bubble {
+            max-width: 78%; padding: 10px 14px; font-size: 14px; line-height: 1.48;
+            word-wrap: break-word;
+          }
+          .user .bubble {
+            background: linear-gradient(180deg, #3597FF 0%, #007AFF 100%);
+            color: #FFFFFF;
+            border-radius: 18px 18px 4px 18px;
+          }
+          .assistant .bubble {
+            background: #E9E9EB; color: #1C1C1E;
+            border-radius: 18px 18px 18px 4px;
+          }
+          .model-tag { font-size: 11px; font-weight: 600; color: #636366; margin-bottom: 4px; }
+          .reply-quote {
+            border-left: 2.5px solid #007AFF; background: rgba(0,0,0,0.08);
+            border-radius: 7px; padding: 5px 8px; margin-bottom: 6px; font-size: 12px;
+          }
+          .user .reply-quote { border-left-color: rgba(255,255,255,0.85); background: rgba(0,0,0,0.16); }
+          .att-badge { font-size: 12px; opacity: 0.9; margin-bottom: 4px; }
+          .thinking { background: rgba(0,0,0,0.05); border-radius: 8px; padding: 6px 10px; margin-bottom: 8px; }
+          .thinking summary { cursor: pointer; font-size: 12px; font-weight: 600; color: #8E8E93; }
+          .think-body { white-space: pre-wrap; font-family: inherit; font-size: 12px; margin: 6px 0 0 0; }
+        </style>
+        </head>
+        <body>
+          <div class="container">
+            <h1>\(Self.escapeHTML(docData.title))</h1>
+            <div class="subtitle">\(Self.escapeHTML(docData.subtitle))</div>
+            \(bodyRows)
+          </div>
+        </body>
+        </html>
+        """
+    }
+
+    private struct VisualExportMessageItem {
+        let role: String
+        let modelName: String
+        let content: String
+        let thinking: String
+        let replyQuote: String
+        let attachments: [AttachmentRecord]
+    }
+
+    private func buildVisualExportComponents(conversationId id: String) -> (title: String, subtitle: String, messages: [VisualExportMessageItem])? {
+        let conv = conversations.first(where: { $0.id == id })
+            ?? (try? store.listConversations().first(where: { $0.id == id }))
+        guard let conv,
+              let exportedMessages = try? store.listMessages(conversationId: id) else {
+            return nil
+        }
+        let allAttachments = (try? store.listAttachments(conversationId: id)) ?? []
+        let byMsg = Dictionary(grouping: allAttachments, by: \.messageId)
+
+        let createdDate = Date(timeIntervalSince1970: TimeInterval(conv.createdAt) / 1000.0)
+        let dateStr = ISO8601DateFormatter().string(from: createdDate)
+        let subtitle = conv.modelName.isEmpty
+            ? "Exported \(dateStr)"
+            : "Model: \(conv.modelName) · Created: \(dateStr)"
+
+        let items = exportedMessages.map { msg in
+            VisualExportMessageItem(
+                role: msg.role,
+                modelName: msg.modelName,
+                content: msg.content,
+                thinking: msg.thinking,
+                replyQuote: msg.replyQuote,
+                attachments: byMsg[msg.id] ?? []
+            )
+        }
+        return (conv.title, subtitle, items)
+    }
+
+    private static func escapeHTML(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
     // MARK: - Chat Streaming
@@ -555,6 +843,25 @@ public final class ChatController: ObservableObject {
             sequence: nextSeq + 1
         )
 
+        let webEnabled = isWebAccessEnabled(for: convId)
+
+        let sessionState = StreamingSessionState()
+        sessionState.isWaitingForFirstToken = true
+        sessionState.messageId = assistantMessage.id
+        sessionState.activeModelName = activeModel
+        sessionState.phase = webEnabled && OllamaWebSearch.shouldSearchWeb(for: trimmed)
+            ? .searchingWeb
+            : (runningModels.contains(where: { $0.name == activeModel }) ? .generating : .loadingModel)
+        sessionState.blocks = []
+        sessionState.thinking = ""
+        sessionState.webSources = []
+
+        let runId = UUID()
+        streamingStates[convId] = sessionState
+        generationRunIds[convId] = runId
+        generatingConversationIds.insert(convId)
+        lastError = nil
+
         do {
             try store.insertMessage(userMessage)
             let records = attachments.map { $0.toRecord(messageId: userMessage.id) }
@@ -573,22 +880,27 @@ public final class ChatController: ObservableObject {
             }
             conversations = try store.listConversations()
         } catch {
+            if generationRunIds[convId] == runId {
+                streamingStates.removeValue(forKey: convId)
+                generationRunIds.removeValue(forKey: convId)
+                generatingConversationIds.remove(convId)
+            }
             lastError = error.localizedDescription
             return
         }
 
         let convMessages = (try? store.listMessages(conversationId: convId)) ?? []
-        let historyPayload = await buildChatHistory(
-            for: convMessages.dropLast(),
-            conversationId: convId,
-            currentMessageId: userMessage.id,
-            currentAttachments: attachments
-        )
-        await streamAssistantReply(
+        await runGenerationTask(
             convId: convId,
+            convTitle: conversations.first(where: { $0.id == convId })?.title ?? "Chat",
             activeModel: activeModel,
-            historyPayload: historyPayload,
-            assistantMessage: assistantMessage
+            priorMessages: convMessages.dropLast(),
+            currentMessageId: userMessage.id,
+            currentAttachments: attachments,
+            webQueryText: webEnabled ? trimmed : nil,
+            assistantMessage: assistantMessage,
+            sessionState: sessionState,
+            runId: runId
         )
     }
 
@@ -607,42 +919,71 @@ public final class ChatController: ObservableObject {
             return
         }
 
+        let webEnabled = isWebAccessEnabled(for: convId)
+        let lastUserText = messages
+            .filter { $0.sequence < target.sequence && $0.role == "user" }
+            .last?.content
+
+        let assistantMessage = MessageRecord(
+            conversationId: convId,
+            role: "assistant",
+            content: "",
+            thinking: "",
+            modelName: activeModel,
+            createdAt: Self.nowMs(),
+            sequence: target.sequence
+        )
+
+        let sessionState = StreamingSessionState()
+        sessionState.isWaitingForFirstToken = true
+        sessionState.messageId = assistantMessage.id
+        sessionState.activeModelName = activeModel
+        sessionState.phase = (webEnabled && OllamaWebSearch.shouldSearchWeb(for: lastUserText ?? ""))
+            ? .searchingWeb
+            : (runningModels.contains(where: { $0.name == activeModel }) ? .generating : .loadingModel)
+        sessionState.blocks = []
+        sessionState.thinking = ""
+        sessionState.webSources = []
+
+        let runId = UUID()
+        streamingStates[convId] = sessionState
+        generationRunIds[convId] = runId
+        generatingConversationIds.insert(convId)
+        lastError = nil
+
         let toDelete = messages.filter { $0.sequence >= target.sequence }
         do {
             for msg in toDelete {
                 try store.deleteMessage(id: msg.id)
             }
-            let assistantMessage = MessageRecord(
-                conversationId: convId,
-                role: "assistant",
-                content: "",
-                thinking: "",
-                modelName: activeModel,
-                createdAt: Self.nowMs(),
-                sequence: target.sequence
-            )
             try store.insertMessage(assistantMessage)
             if selectedConversationId == convId {
                 loadMessagesAndAttachments(for: convId)
             }
             conversations = try store.listConversations()
-
-            let convMessages = (try? store.listMessages(conversationId: convId)) ?? []
-            let historyPayload = await buildChatHistory(
-                for: convMessages.dropLast(),
-                conversationId: convId,
-                currentMessageId: "",
-                currentAttachments: []
-            )
-            await streamAssistantReply(
-                convId: convId,
-                activeModel: activeModel,
-                historyPayload: historyPayload,
-                assistantMessage: assistantMessage
-            )
         } catch {
+            if generationRunIds[convId] == runId {
+                streamingStates.removeValue(forKey: convId)
+                generationRunIds.removeValue(forKey: convId)
+                generatingConversationIds.remove(convId)
+            }
             lastError = error.localizedDescription
+            return
         }
+
+        let convMessages = (try? store.listMessages(conversationId: convId)) ?? []
+        await runGenerationTask(
+            convId: convId,
+            convTitle: conversations.first(where: { $0.id == convId })?.title ?? "Chat",
+            activeModel: activeModel,
+            priorMessages: convMessages.dropLast(),
+            currentMessageId: "",
+            currentAttachments: [],
+            webQueryText: webEnabled ? lastUserText : nil,
+            assistantMessage: assistantMessage,
+            sessionState: sessionState,
+            runId: runId
+        )
     }
 
     public func editAndResend(userMessageId: String, newText: String) async {
@@ -686,31 +1027,20 @@ public final class ChatController: ObservableObject {
         await sendMessage(text: trimmed, attachments: [], replyTo: preservedReply, conversationId: convId)
     }
 
-    private func streamAssistantReply(
+    private func runGenerationTask(
         convId: String,
+        convTitle: String,
         activeModel: String,
-        historyPayload initialPayload: [OllamaChatMessage],
-        assistantMessage: MessageRecord
+        priorMessages: ArraySlice<MessageRecord>,
+        currentMessageId: String,
+        currentAttachments: [PreparedAttachment],
+        webQueryText: String?,
+        assistantMessage: MessageRecord,
+        sessionState: StreamingSessionState,
+        runId: UUID
     ) async {
-        var historyPayload = initialPayload
         let genSettings = settingsStore.generation
         let trimmedSystem = genSettings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSystem.isEmpty {
-            historyPayload.insert(OllamaChatMessage(role: "system", content: trimmedSystem), at: 0)
-        }
-
-        let sessionState = StreamingSessionState()
-        sessionState.isWaitingForFirstToken = true
-        sessionState.messageId = assistantMessage.id
-        sessionState.blocks = []
-        sessionState.thinking = ""
-
-        let runId = UUID()
-        streamingStates[convId] = sessionState
-        generationRunIds[convId] = runId
-        generatingConversationIds.insert(convId)
-        lastError = nil
-
         let modelSupportsThinking = models.first(where: { $0.name == activeModel })?.capabilities.supportsThinking
             ?? activeCapabilities.supportsThinking
         let thinkParam: Bool?
@@ -723,62 +1053,118 @@ public final class ChatController: ObservableObject {
             thinkParam = false
         }
         let chatOptions = genSettings.ollamaOptionsDictionary()
-        let keepAliveParam = genSettings.keepAlive.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawKeepAlive = genSettings.keepAlive.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackServerKeepAlive = settingsStore.server.defaultKeepAlive.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveKeepAlive = rawKeepAlive.isEmpty ? fallbackServerKeepAlive : rawKeepAlive
+        let recentUsers = priorMessages
+            .dropLast()
+            .filter { $0.role == "user" }
+            .suffix(2)
+            .map(\.content)
 
         let task = Task { [weak self] in
             guard let self else { return }
+
+            var historyPayload = await self.buildChatHistory(
+                for: priorMessages,
+                conversationId: convId,
+                currentMessageId: currentMessageId,
+                currentAttachments: currentAttachments
+            )
+
+            if !trimmedSystem.isEmpty {
+                historyPayload.insert(OllamaChatMessage(role: "system", content: trimmedSystem), at: 0)
+            }
+
+            if !Task.isCancelled,
+               let webQueryText,
+               OllamaWebSearch.shouldSearchWeb(for: webQueryText) {
+                sessionState.phase = .searchingWeb
+                if let webContext = await OllamaWebSearch.gatherContext(
+                    for: webQueryText,
+                    recentUserMessages: Array(recentUsers)
+                ), !Task.isCancelled {
+                    sessionState.webSources = webContext.sources
+                    self.webSourcesByMessageId[assistantMessage.id] = webContext.sources
+                    historyPayload.insert(OllamaChatMessage(role: "system", content: webContext.promptBlock), at: min(1, historyPayload.count))
+                }
+            }
+
+            if !Task.isCancelled {
+                let isAlreadyLoaded = self.runningModels.contains(where: { $0.name == activeModel })
+                sessionState.phase = isAlreadyLoaded ? .generating : .loadingModel
+            }
+
             let mdParser = IncrementalMarkdownParser()
             var accumulatedContent = ""
             var accumulatedThinking = ""
             var lastPublishTime = DispatchTime.now().uptimeNanoseconds
+            var lastPersistTime = lastPublishTime
             var didPublishFirstToken = false
-            let throttleIntervalNs: UInt64 = 8_000_000 // ~120 Hz ProMotion cap
+            let publishThrottleNs: UInt64 = 16_000_000 // ~60 Hz smooth real-time rich formatting
+            let persistCheckpointNs: UInt64 = 750_000_000
 
-            do {
-                for try await event in client.streamChat(
-                    model: activeModel,
-                    messages: historyPayload,
-                    think: thinkParam,
-                    options: chatOptions,
-                    keepAlive: keepAliveParam.isEmpty ? nil : keepAliveParam
-                ) {
-                    if Task.isCancelled { break }
-                    if case .chatDelta(let contentDelta, let thinkingDelta, let done, _, _, _) = event {
-                        var receivedDelta = false
-                        if !thinkingDelta.isEmpty {
-                            sessionState.isWaitingForFirstToken = false
-                            accumulatedThinking.append(thinkingDelta)
-                            mdParser.appendThinking(thinkingDelta)
-                            receivedDelta = true
-                        }
-                        if !contentDelta.isEmpty {
-                            sessionState.isWaitingForFirstToken = false
-                            accumulatedContent.append(contentDelta)
-                            mdParser.append(contentDelta)
-                            receivedDelta = true
-                        }
-
-                        let nowNs = DispatchTime.now().uptimeNanoseconds
-                        if done || (!didPublishFirstToken && receivedDelta) || (nowNs - lastPublishTime >= throttleIntervalNs) {
-                            sessionState.thinking = accumulatedThinking
-                            sessionState.blocks = mdParser.blocks
-                            if receivedDelta {
-                                didPublishFirstToken = true
+            if !Task.isCancelled {
+                do {
+                    for try await event in self.client.streamChat(
+                        model: activeModel,
+                        messages: historyPayload,
+                        think: thinkParam,
+                        options: chatOptions,
+                        keepAlive: effectiveKeepAlive.isEmpty ? nil : effectiveKeepAlive
+                    ) {
+                        if Task.isCancelled { break }
+                        if case .chatDelta(let contentDelta, let thinkingDelta, let done, _, _, _) = event {
+                            var receivedDelta = false
+                            if !thinkingDelta.isEmpty {
+                                sessionState.isWaitingForFirstToken = false
+                                sessionState.phase = .generating
+                                accumulatedThinking.append(thinkingDelta)
+                                mdParser.appendThinking(thinkingDelta)
+                                receivedDelta = true
                             }
-                            lastPublishTime = nowNs
+                            if !contentDelta.isEmpty {
+                                sessionState.isWaitingForFirstToken = false
+                                sessionState.phase = .generating
+                                accumulatedContent.append(contentDelta)
+                                mdParser.append(contentDelta)
+                                receivedDelta = true
+                            }
+
+                            let nowNs = DispatchTime.now().uptimeNanoseconds
+                            if done || (!didPublishFirstToken && receivedDelta) || (nowNs - lastPublishTime >= publishThrottleNs) {
+                                sessionState.thinking = accumulatedThinking
+                                sessionState.blocks = mdParser.blocks
+                                if receivedDelta {
+                                    didPublishFirstToken = true
+                                }
+                                lastPublishTime = nowNs
+                            }
+
+                            if !done && (nowNs - lastPersistTime >= persistCheckpointNs) {
+                                try? self.store.updateMessageContent(
+                                    id: assistantMessage.id,
+                                    content: accumulatedContent,
+                                    thinking: accumulatedThinking,
+                                    updatedAt: Self.nowMs()
+                                )
+                                lastPersistTime = nowNs
+                            }
                         }
                     }
-                }
-            } catch {
-                if !Task.isCancelled {
-                    self.lastError = error.localizedDescription
+                } catch {
+                    if !Task.isCancelled {
+                        if self.selectedConversationId == convId {
+                            self.lastError = error.localizedDescription
+                        } else {
+                            self.lastError = "[\(convTitle)] \(error.localizedDescription)"
+                        }
+                    }
                 }
             }
 
             mdParser.finish()
             let finalBlocks = mdParser.blocks
-            sessionState.blocks = finalBlocks
-            sessionState.thinking = accumulatedThinking
 
             // Extract thinking from <think>...</think> blocks if model emitted inline tags.
             var persistedThinking = accumulatedThinking
@@ -791,34 +1177,60 @@ public final class ChatController: ObservableObject {
                 }
             }
 
-            try? self.store.updateMessageContent(
-                id: assistantMessage.id,
-                content: accumulatedContent,
-                thinking: persistedThinking,
-                updatedAt: Self.nowMs()
+            self.finalizeGeneration(
+                convId: convId,
+                runId: runId,
+                assistantMessageId: assistantMessage.id,
+                sessionState: sessionState,
+                finalBlocks: finalBlocks,
+                accumulatedContent: accumulatedContent,
+                persistedThinking: persistedThinking
             )
-
-            sessionState.isWaitingForFirstToken = false
-            sessionState.messageId = nil
-
-            if self.generationRunIds[convId] == runId {
-                self.generationTasks.removeValue(forKey: convId)
-                self.generationRunIds.removeValue(forKey: convId)
-                self.streamingStates.removeValue(forKey: convId)
-                self.generatingConversationIds.remove(convId)
-            }
-
-            if self.selectedConversationId == convId {
-                self.loadMessagesAndAttachments(for: convId)
-            }
-            if let updatedConvs = try? self.store.listConversations() {
-                self.conversations = updatedConvs
-            }
             await self.refreshRunningModels()
         }
 
         generationTasks[convId] = task
         await task.value
+    }
+
+    private func finalizeGeneration(
+        convId: String,
+        runId: UUID,
+        assistantMessageId: String,
+        sessionState: StreamingSessionState,
+        finalBlocks: [MarkdownBlock],
+        accumulatedContent: String,
+        persistedThinking: String
+    ) {
+        sessionState.blocks = finalBlocks
+        sessionState.thinking = persistedThinking
+        sessionState.isWaitingForFirstToken = false
+        sessionState.messageId = nil
+
+        if accumulatedContent.isEmpty && persistedThinking.isEmpty && Task.isCancelled {
+            try? store.deleteMessage(id: assistantMessageId)
+        } else {
+            try? store.updateMessageContent(
+                id: assistantMessageId,
+                content: accumulatedContent,
+                thinking: persistedThinking,
+                updatedAt: Self.nowMs()
+            )
+        }
+
+        if generationRunIds[convId] == runId {
+            generationTasks.removeValue(forKey: convId)
+            generationRunIds.removeValue(forKey: convId)
+            streamingStates.removeValue(forKey: convId)
+            generatingConversationIds.remove(convId)
+        }
+
+        if selectedConversationId == convId {
+            loadMessagesAndAttachments(for: convId)
+        }
+        if let updatedConvs = try? store.listConversations() {
+            conversations = updatedConvs
+        }
     }
 
     public func stopGenerating(conversationId: String? = nil) {

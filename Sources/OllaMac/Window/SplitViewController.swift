@@ -27,6 +27,8 @@ final class SplitViewController: NSSplitViewController {
         if #available(macOS 13.0, *) {
             sidebarHost.sizingOptions = []
         }
+        sidebarHost.view.wantsLayer = true
+        sidebarHost.view.layer?.backgroundColor = NSColor.clear.cgColor
         self.sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarHost)
         self.sidebarItem.minimumThickness = 230
         self.sidebarItem.maximumThickness = 360
