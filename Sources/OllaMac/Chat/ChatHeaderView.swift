@@ -157,6 +157,10 @@ private struct ModelLoadingIndicatorView: View {
         switch streamingState.phase {
         case .searchingWeb:
             return "Searching the web…"
+        case .runningTool(let title):
+            return "Running \(title)…"
+        case .awaitingApproval:
+            return "Waiting for approval…"
         case .loadingModel:
             return "Loading model…"
         case .generating:
@@ -164,8 +168,21 @@ private struct ModelLoadingIndicatorView: View {
         }
     }
 
-    var body: some View {
+    private var shouldShow: Bool {
         if streamingState.isWaitingForFirstToken {
+            return true
+        }
+        guard streamingState.messageId != nil else { return false }
+        switch streamingState.phase {
+        case .searchingWeb, .runningTool, .awaitingApproval:
+            return true
+        case .loadingModel, .generating:
+            return false
+        }
+    }
+
+    var body: some View {
+        if shouldShow {
             HStack(spacing: 5) {
                 ProgressView()
                     .scaleEffect(0.55)

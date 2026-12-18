@@ -78,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ActiveProcessRegistry.shared.stopAll()
         stopOllamaOnce()
     }
 
@@ -195,7 +196,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func newChatAction(_ sender: Any?) {
         showMainWindow()
-        _ = chatController.createNewConversation()
+        if chatController.activeMode == .code {
+            let currentWorkspace: String
+            if let selId = chatController.selectedConversationId,
+               let conv = chatController.conversations.first(where: { $0.id == selId }),
+               conv.mode == .code {
+                currentWorkspace = conv.workspacePath
+            } else {
+                currentWorkspace = ""
+            }
+            _ = chatController.createNewConversation(mode: .code, workspacePath: currentWorkspace)
+        } else {
+            _ = chatController.createNewConversation(mode: .chat)
+        }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
         }
@@ -209,9 +222,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func focusSearchAction(_ sender: Any?) {
         showMainWindow()
+        if let responder = mainWindowController?.window?.firstResponder as? NSView,
+           responder.className.contains("CodeEditorTextView") {
+            NotificationCenter.default.post(name: .ollamacFindInEditor, object: nil)
+            return
+        }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .ollamacFocusSearch, object: nil)
         }
+    }
+
+    @objc private func saveActiveEditorAction(_ sender: Any?) {
+        NotificationCenter.default.post(name: .ollamacSaveEditor, object: nil)
     }
 
     @objc private func toggleSidebarAction(_ sender: Any?) {
@@ -288,6 +310,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let newChatItem = NSMenuItem(title: "New Chat", action: #selector(newChatAction(_:)), keyEquivalent: "n")
         newChatItem.target = self
         fileMenu.addItem(newChatItem)
+        let saveFileItem = NSMenuItem(title: "Save File", action: #selector(saveActiveEditorAction(_:)), keyEquivalent: "s")
+        saveFileItem.target = self
+        fileMenu.addItem(saveFileItem)
         let exportItem = NSMenuItem(title: "Export Chat…", action: #selector(exportChatAction(_:)), keyEquivalent: "E")
         exportItem.keyEquivalentModifierMask = [.command, .shift]
         exportItem.target = self

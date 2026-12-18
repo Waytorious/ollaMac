@@ -6,6 +6,13 @@ import UniformTypeIdentifiers
 extension Notification.Name {
     static let ollamacFocusSearch = Notification.Name("OllaMac.focusSearch")
     static let ollamacFocusComposer = Notification.Name("OllaMac.focusComposer")
+    static let ollamacInsertComposerReference = Notification.Name("OllaMac.insertComposerReference")
+    static let ollamacFindInEditor = Notification.Name("OllaMac.findInEditor")
+    static let ollamacSaveEditor = Notification.Name("OllaMac.saveEditor")
+    static let ollamacCheckpointsDidChange = Notification.Name("OllaMac.checkpointsDidChange")
+    static let ollamacOpenCodeFile = Notification.Name("OllaMac.openCodeFile")
+    static let ollamacOpenCodeDiff = Notification.Name("OllaMac.openCodeDiff")
+    static let ollamacFocusTerminalTab = Notification.Name("OllaMac.focusTerminalTab")
 }
 
 enum ChatExportFormat: Int, CaseIterable {
@@ -120,12 +127,25 @@ struct SidebarView: View {
     @State private var editingConversationId: String?
     @State private var renameDraft: String = ""
 
+    private var modeConversations: [ConversationRecord] {
+        chatController.conversations(for: chatController.activeMode)
+    }
+
     private var pinnedConversations: [ConversationRecord] {
-        chatController.conversations.filter(\.pinned)
+        modeConversations.filter(\.pinned)
     }
 
     private var recentConversations: [ConversationRecord] {
-        chatController.conversations.filter { !$0.pinned }
+        modeConversations.filter { !$0.pinned }
+    }
+
+    private var modeBinding: Binding<ConversationMode> {
+        Binding(
+            get: { chatController.activeMode },
+            set: { newMode in
+                chatController.switchMode(newMode)
+            }
+        )
     }
 
     var body: some View {
@@ -134,9 +154,22 @@ struct SidebarView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                SidebarSearchField(text: $searchText, placeholder: "Search")
+                Picker("", selection: modeBinding) {
+                    Text("Chat").tag(ConversationMode.chat)
+                    Text("Code").tag(ConversationMode.code)
+                }
+                .pickerStyle(SegmentedPickerStyle())
+                .labelsHidden()
+                .padding(.top, 6)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
+
+                SidebarSearchField(
+                    text: $searchText,
+                    placeholder: chatController.activeMode == .code ? "Search Sessions" : "Search"
+                )
                     .frame(height: 26)
-                    .padding(.top, 4)
+                    .padding(.top, 2)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 10)
 
@@ -147,12 +180,16 @@ struct SidebarView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             searchResultsSection
-                        } else if chatController.conversations.isEmpty {
+                        } else if modeConversations.isEmpty {
                             VStack(spacing: 8) {
-                                Text("No Conversations")
+                                Text(chatController.activeMode == .code ? "No Coding Sessions" : "No Conversations")
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundColor(.secondary)
-                                Text("Press ⌘N or click the compose icon to start chatting.")
+                                Text(
+                                    chatController.activeMode == .code
+                                        ? "Press ⌘N or open a project folder to start coding."
+                                        : "Press ⌘N or click the compose icon to start chatting."
+                                )
                                     .font(.system(size: 11))
                                     .foregroundColor(.secondary)
                                     .multilineTextAlignment(.center)
@@ -183,12 +220,26 @@ struct SidebarView: View {
             }
         }
         .onChange(of: searchText) { newValue in
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                searchHits = []
-            } else {
-                searchHits = chatController.searchConversations(query: trimmed)
+            refreshSearchHits(query: newValue)
+        }
+        .onChange(of: chatController.activeMode) { _ in
+            refreshSearchHits(query: searchText)
+        }
+        .onChange(of: chatController.conversations.count) { _ in
+            if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                refreshSearchHits(query: searchText)
             }
+        }
+    }
+
+    private func refreshSearchHits(query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            searchHits = []
+        } else {
+            let allowedIds = Set(modeConversations.map(\.id))
+            searchHits = chatController.searchConversations(query: trimmed)
+                .filter { allowedIds.contains($0.conversationId) }
         }
     }
 
@@ -347,6 +398,13 @@ private struct ConversationRowView: View {
         return conversation.modelName.isEmpty ? "No messages yet" : conversation.modelName
     }
 
+    private var workspaceBadgeLabel: String? {
+        guard conversation.mode == .code else { return nil }
+        let trimmed = conversation.workspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "No folder" }
+        return URL(fileURLWithPath: trimmed).lastPathComponent
+    }
+
     var body: some View {
         Button(action: onSelect) {
             VStack(alignment: .leading, spacing: 3) {
@@ -395,6 +453,18 @@ private struct ConversationRowView: View {
                     Text(timestampText)
                         .font(.system(size: 11))
                         .foregroundColor(isSelected ? Color.white.opacity(0.85) : Color(NSColor.secondaryLabelColor))
+                }
+
+                if let badge = workspaceBadgeLabel {
+                    HStack(spacing: 4) {
+                        Image(systemName: conversation.workspacePath.isEmpty ? "folder" : "folder.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                        Text(badge)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                            .lineLimit(1)
+                    }
                 }
 
                 let previewColor = isSelected ? NSColor.white.withAlphaComponent(0.9) : NSColor.secondaryLabelColor

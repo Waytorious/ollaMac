@@ -10,13 +10,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/proc.h>
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <util.h>
 
 extern char **environ;
 
@@ -858,4 +861,207 @@ size_t ollamac_supervisor_copy_logs(ollamac_supervisor_t *sup, char *out_buf, si
     out_buf[to_copy] = '\0';
     pthread_mutex_unlock(&sup->mu);
     return to_copy;
+}
+
+static void set_fd_cloexec_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    int fd_flags = fcntl(fd, F_GETFD, 0);
+    if (fd_flags >= 0) {
+        fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+    }
+}
+
+int ollamac_proc_spawn_pgid(
+    const char *shell_path,
+    const char *command,
+    const char *cwd,
+    const char *const *envp,
+    pid_t *out_pid,
+    int *out_stdout_fd,
+    int *out_stderr_fd
+) {
+    if (!shell_path || shell_path[0] == '\0' || !command || !out_pid || !out_stdout_fd || !out_stderr_fd) {
+        return -1;
+    }
+    *out_pid = -1;
+    *out_stdout_fd = -1;
+    *out_stderr_fd = -1;
+
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    int devnull = -1;
+
+    if (pipe(out_pipe) != 0) {
+        return -1;
+    }
+    if (pipe(err_pipe) != 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return -1;
+    }
+    devnull = open("/dev/null", O_RDONLY);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        if (devnull >= 0) close(devnull);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        return -1;
+    }
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        if (devnull >= 0) close(devnull);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        return -1;
+    }
+
+    if (devnull >= 0) {
+        posix_spawn_file_actions_adddup2(&actions, devnull, STDIN_FILENO);
+        if (devnull > STDERR_FILENO) {
+            posix_spawn_file_actions_addclose(&actions, devnull);
+        }
+    }
+    posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
+    posix_spawn_file_actions_addclose(&actions, out_pipe[1]);
+    posix_spawn_file_actions_addclose(&actions, err_pipe[0]);
+    posix_spawn_file_actions_addclose(&actions, err_pipe[1]);
+
+    if (cwd && cwd[0] != '\0') {
+        posix_spawn_file_actions_addchdir_np(&actions, cwd);
+    }
+
+    short sflags = POSIX_SPAWN_SETPGROUP;
+    posix_spawnattr_setflags(&attr, sflags);
+    posix_spawnattr_setpgroup(&attr, 0);
+
+    char *argv[] = {(char *)shell_path, (char *)"-c", (char *)command, NULL};
+    char *const *chosen_env = envp ? (char *const *)envp : environ;
+
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, shell_path, &actions, &attr, argv, chosen_env);
+
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    if (devnull >= 0) {
+        close(devnull);
+    }
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    if (rc != 0 || pid <= 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        return -1;
+    }
+
+    set_fd_cloexec_nonblock(out_pipe[0]);
+    set_fd_cloexec_nonblock(err_pipe[0]);
+    *out_pid = pid;
+    *out_stdout_fd = out_pipe[0];
+    *out_stderr_fd = err_pipe[0];
+    return 0;
+}
+
+int ollamac_proc_spawn_pty(
+    const char *shell_path,
+    const char *cwd,
+    const char *const *envp,
+    int rows,
+    int cols,
+    pid_t *out_pid,
+    int *out_master_fd
+) {
+    if (!shell_path || shell_path[0] == '\0' || !out_pid || !out_master_fd) {
+        return -1;
+    }
+    *out_pid = -1;
+    *out_master_fd = -1;
+
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = (unsigned short)(rows > 0 ? rows : 24);
+    ws.ws_col = (unsigned short)(cols > 0 ? cols : 80);
+
+    int master_fd = -1;
+    int slave_fd = -1;
+    if (openpty(&master_fd, &slave_fd, NULL, NULL, &ws) != 0) {
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(master_fd);
+        close(slave_fd);
+        return -1;
+    }
+
+    if (pid == 0) {
+        /* Async-signal-safe setup only before execve. */
+        close(master_fd);
+        setsid();
+        ioctl(slave_fd, TIOCSCTTY, 0);
+        dup2(slave_fd, STDIN_FILENO);
+        dup2(slave_fd, STDOUT_FILENO);
+        dup2(slave_fd, STDERR_FILENO);
+        if (slave_fd > STDERR_FILENO) {
+            close(slave_fd);
+        }
+        if (cwd && cwd[0] != '\0') {
+            if (chdir(cwd) != 0) {
+                /* Keep inherited cwd if target cannot be entered. */
+            }
+        }
+        char *argv[] = {(char *)shell_path, (char *)"-l", NULL};
+        char *const *chosen_env = envp ? (char *const *)envp : environ;
+        execve(shell_path, argv, chosen_env);
+        _exit(127);
+    }
+
+    close(slave_fd);
+    set_fd_cloexec_nonblock(master_fd);
+    *out_pid = pid;
+    *out_master_fd = master_fd;
+    return 0;
+}
+
+int ollamac_proc_pty_resize(int master_fd, int rows, int cols) {
+    if (master_fd < 0 || rows <= 0 || cols <= 0) {
+        return -1;
+    }
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = (unsigned short)rows;
+    ws.ws_col = (unsigned short)cols;
+    return ioctl(master_fd, TIOCSWINSZ, &ws) == 0 ? 0 : -1;
+}
+
+int ollamac_proc_wait_pid_noblock(pid_t pid, int *out_exit_code) {
+    if (pid <= 0) {
+        return -1;
+    }
+    int status = 0;
+    pid_t res = waitpid(pid, &status, WNOHANG);
+    if (res == 0) {
+        return 0;
+    }
+    if (res < 0) {
+        return -1;
+    }
+    if (out_exit_code) {
+        if (WIFEXITED(status)) {
+            *out_exit_code = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+            *out_exit_code = 128 + WTERMSIG(status);
+        } else {
+            *out_exit_code = status;
+        }
+    }
+    return 1;
 }

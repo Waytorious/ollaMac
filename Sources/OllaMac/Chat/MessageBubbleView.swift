@@ -4,8 +4,13 @@ import SwiftUI
 
 struct MessageBubbleView: View {
     let message: MessageRecord
+    let conversationId: String
+    let workspacePath: String
     let attachments: [AttachmentRecord]
     let webSources: [WebSearchResultItem]
+    let toolEvents: [AgentToolEvent]
+    let pendingApproval: PendingCommandApproval?
+    let activeCheckpointIds: Set<String>
     let showTail: Bool
     let isStreaming: Bool
     let streamingState: StreamingSessionState
@@ -16,6 +21,12 @@ struct MessageBubbleView: View {
     let referencedMessage: MessageRecord?
     let isHighlighted: Bool
     let isLastAssistantMessage: Bool
+    let onResolveApproval: (CommandApprovalResolution) -> Void
+    let onRevertCheckpoint: (String) -> Void
+    let onStopCommand: (String) -> Void
+    let onOpenCodeFile: (String) -> Void
+    let onOpenCodeDiff: (AgentToolEvent) -> Void
+    let onOpenInTerminal: (AgentToolEvent) -> Void
     let onReply: (String?) -> Void
     let onJumpToMessage: (String) -> Void
     let onQuickLookAttachments: ([AttachmentRecord], Int) -> Void
@@ -101,14 +112,24 @@ struct MessageBubbleView: View {
                 } else if isStreaming {
                     StreamingAssistantContentView(
                         messageId: message.id,
+                        conversationId: conversationId,
+                        workspacePath: workspacePath,
                         streamingState: streamingState,
+                        pendingApproval: pendingApproval,
+                        activeCheckpointIds: activeCheckpointIds,
                         hideThinkingByDefault: hideThinkingByDefault,
                         showTail: showTail,
-                        maxContentWidth: max(120, maxContentWidth - 34)
+                        maxContentWidth: max(120, maxContentWidth - 34),
+                        onResolveApproval: onResolveApproval,
+                        onRevertCheckpoint: onRevertCheckpoint,
+                        onStopCommand: onStopCommand,
+                        onOpenCodeFile: onOpenCodeFile,
+                        onOpenCodeDiff: onOpenCodeDiff,
+                        onOpenInTerminal: onOpenInTerminal
                     )
                 } else {
                     let blocks = RichTextRenderCache.shared.parsedBlocks(for: message)
-                    if !blocks.isEmpty || !webSources.isEmpty {
+                    if !blocks.isEmpty || !webSources.isEmpty || !toolEvents.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             if !message.replyQuote.isEmpty {
                                 QuotedReplyPreviewBubble(
@@ -120,6 +141,22 @@ struct MessageBubbleView: View {
                                             onJumpToMessage(message.replyToMessageId)
                                         }
                                     }
+                                )
+                            }
+
+                            if !toolEvents.isEmpty {
+                                ToolEventCardsView(
+                                    events: toolEvents,
+                                    conversationId: conversationId,
+                                    workspacePath: workspacePath,
+                                    pendingApproval: nil,
+                                    activeCheckpointIds: activeCheckpointIds,
+                                    onResolveApproval: onResolveApproval,
+                                    onRevertCheckpoint: onRevertCheckpoint,
+                                    onStopCommand: onStopCommand,
+                                    onOpenFile: onOpenCodeFile,
+                                    onOpenDiff: onOpenCodeDiff,
+                                    onOpenInTerminal: onOpenInTerminal
                                 )
                             }
 
@@ -208,22 +245,51 @@ struct MessageBubbleView: View {
 
 private struct StreamingAssistantContentView: View {
     let messageId: String
+    let conversationId: String
+    let workspacePath: String
     @ObservedObject var streamingState: StreamingSessionState
+    let pendingApproval: PendingCommandApproval?
+    let activeCheckpointIds: Set<String>
     let hideThinkingByDefault: Bool
     let showTail: Bool
     let maxContentWidth: CGFloat
+    let onResolveApproval: (CommandApprovalResolution) -> Void
+    let onRevertCheckpoint: (String) -> Void
+    let onStopCommand: (String) -> Void
+    let onOpenCodeFile: (String) -> Void
+    let onOpenCodeDiff: (AgentToolEvent) -> Void
+    let onOpenInTerminal: (AgentToolEvent) -> Void
 
     var body: some View {
-        if !streamingState.blocks.isEmpty {
+        if !streamingState.blocks.isEmpty || !streamingState.toolEvents.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                MarkdownBlocksView(
-                    messageId: messageId,
-                    blocks: streamingState.blocks,
-                    maxContentWidth: maxContentWidth,
-                    isStreaming: true,
-                    hideThinkingByDefault: hideThinkingByDefault,
-                    onQuoteSelection: nil
-                )
+                if !streamingState.toolEvents.isEmpty {
+                    ToolEventCardsView(
+                        events: streamingState.toolEvents,
+                        conversationId: conversationId,
+                        workspacePath: workspacePath,
+                        pendingApproval: pendingApproval,
+                        activeCheckpointIds: activeCheckpointIds,
+                        onResolveApproval: onResolveApproval,
+                        onRevertCheckpoint: onRevertCheckpoint,
+                        onStopCommand: onStopCommand,
+                        onOpenFile: onOpenCodeFile,
+                        onOpenDiff: onOpenCodeDiff,
+                        onOpenInTerminal: onOpenInTerminal
+                    )
+                }
+
+                if !streamingState.blocks.isEmpty {
+                    MarkdownBlocksView(
+                        messageId: messageId,
+                        blocks: streamingState.blocks,
+                        maxContentWidth: maxContentWidth,
+                        isStreaming: true,
+                        hideThinkingByDefault: hideThinkingByDefault,
+                        onQuoteSelection: nil
+                    )
+                }
+
                 if !streamingState.webSources.isEmpty {
                     WebSourcesStripView(sources: streamingState.webSources)
                 }

@@ -10,6 +10,7 @@ struct ChatPaneView: View {
     let onOpenModels: () -> Void
     let onOpenSettings: () -> Void
     let onRestartOllama: () -> Void
+    var isEmbeddedInCodeMode: Bool = false
 
     @State private var attachmentNotice: String?
     @State private var replyTarget: ReplyTarget?
@@ -21,6 +22,7 @@ struct ChatPaneView: View {
     @State private var visibleMessageLimit: Int = 80
     @State private var manualScrollToBottomToken: Int = 0
     @State private var loadedReplyConvId: String? = nil
+    @State private var activeCheckpointIds: Set<String> = []
 
     private static let acceptedDropTypes: [UTType] = [
         .fileURL, .image, .png, .jpeg, .tiff, .gif,
@@ -86,12 +88,20 @@ struct ChatPaneView: View {
         }
         .onAppear {
             syncReplyTarget(to: chatController.selectedConversationId)
+            refreshActiveCheckpoints()
         }
         .onChange(of: chatController.selectedConversationId) { newId in
             syncReplyTarget(to: newId)
             editingMessage = nil
             visibleMessageLimit = 80
             isPinnedToBottom = true
+            refreshActiveCheckpoints()
+        }
+        .onChange(of: chatController.checkpointsRevision) { _ in
+            refreshActiveCheckpoints()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .ollamacCheckpointsDidChange)) { _ in
+            refreshActiveCheckpoints()
         }
         .onChange(of: replyTarget) { newReply in
             if let convId = chatController.selectedConversationId {
@@ -110,6 +120,15 @@ struct ChatPaneView: View {
         }
         loadedReplyConvId = newId
         replyTarget = chatController.replyTarget(for: newId)
+    }
+
+    private func refreshActiveCheckpoints() {
+        guard let convId = chatController.selectedConversationId else {
+            activeCheckpointIds = []
+            return
+        }
+        let cps = (try? chatController.store.listCheckpoints(conversationId: convId)) ?? []
+        activeCheckpointIds = Set(cps.map(\.id))
     }
 
     private var shouldShowComposer: Bool {
@@ -180,8 +199,8 @@ struct ChatPaneView: View {
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: 340)
 
-                        Button("New Chat") {
-                            _ = chatController.createNewConversation()
+                        Button(isEmbeddedInCodeMode ? "New Coding Session" : "New Chat") {
+                            _ = chatController.createNewConversation(mode: isEmbeddedInCodeMode ? .code : .chat)
                             DispatchQueue.main.async {
                                 NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
                             }
@@ -225,9 +244,11 @@ struct ChatPaneView: View {
 
     private var transcriptScrollView: some View {
         GeometryReader { geo in
-            let rawWidth = min(580, max(240, geo.size.width - 150))
+            let rawWidth = isEmbeddedInCodeMode
+                ? min(580, max(180, geo.size.width - 72))
+                : min(580, max(240, geo.size.width - 150))
             let maxBubbleWidth = floor(rawWidth / 8.0) * 8.0
-            let rowAvailableWidth = max(240, geo.size.width - 36)
+            let rowAvailableWidth = max(isEmbeddedInCodeMode ? 200 : 240, geo.size.width - (isEmbeddedInCodeMode ? 20 : 36))
             let allMessages = chatController.messages
             let hiddenCount = max(0, allMessages.count - visibleMessageLimit)
             let visibleMessages = hiddenCount > 0 ? Array(allMessages.suffix(visibleMessageLimit)) : allMessages
@@ -272,11 +293,23 @@ struct ChatPaneView: View {
                                 let msgSources = isStreamingMsg
                                     ? activeStreamingState.webSources
                                     : (chatController.webSourcesByMessageId[msg.id] ?? [])
+                                let msgToolEvents = isStreamingMsg
+                                    ? activeStreamingState.toolEvents
+                                    : (chatController.toolEventsByMessageId[msg.id] ?? [])
+                                let convWorkspacePath = activeConvId.flatMap { id in
+                                    chatController.conversations.first(where: { $0.id == id })?.workspacePath
+                                } ?? ""
+                                let pendingApproval = activeConvId.flatMap { chatController.pendingApprovalsByConversationId[$0] }
 
                                 MessageBubbleView(
                                     message: msg,
+                                    conversationId: activeConvId ?? "",
+                                    workspacePath: convWorkspacePath,
                                     attachments: chatController.attachmentsByMessageId[msg.id] ?? [],
                                     webSources: msgSources,
+                                    toolEvents: msgToolEvents,
+                                    pendingApproval: isStreamingMsg ? pendingApproval : nil,
+                                    activeCheckpointIds: activeCheckpointIds,
                                     showTail: isLastInGroup,
                                     isStreaming: isStreamingMsg,
                                     streamingState: activeStreamingState,
@@ -287,6 +320,64 @@ struct ChatPaneView: View {
                                     referencedMessage: refMsg,
                                     isHighlighted: highlightedMessageId == msg.id,
                                     isLastAssistantMessage: msg.id == lastAssistantId,
+                                    onResolveApproval: { resolution in
+                                        if let convId = activeConvId {
+                                            chatController.resolvePendingApproval(conversationId: convId, resolution: resolution)
+                                        }
+                                    },
+                                    onRevertCheckpoint: { cpId in
+                                        if let convId = activeConvId {
+                                            do {
+                                                try chatController.revertCheckpoint(checkpointId: cpId, conversationId: convId)
+                                                refreshActiveCheckpoints()
+                                                NotificationCenter.default.post(name: .ollamacCheckpointsDidChange, object: nil)
+                                            } catch {
+                                                attachmentNotice = error.localizedDescription
+                                            }
+                                        }
+                                    },
+                                    onStopCommand: { eventId in
+                                        if let convId = activeConvId,
+                                           let handle = ActiveProcessRegistry.shared.activeCommands(for: convId).first(where: { $0.id == eventId }) {
+                                            handle.terminate(graceMs: 300)
+                                        }
+                                    },
+                                    onOpenCodeFile: { relPath in
+                                        NotificationCenter.default.post(
+                                            name: .ollamacOpenCodeFile,
+                                            object: nil,
+                                            userInfo: ["workspacePath": convWorkspacePath, "relativePath": relPath]
+                                        )
+                                    },
+                                    onOpenCodeDiff: { ev in
+                                        let baseName = URL(fileURLWithPath: ev.filePath).lastPathComponent
+                                        var info: [String: Any] = [
+                                            "title": "\(baseName) (Diff)",
+                                            "relativePath": ev.filePath,
+                                            "workspacePath": convWorkspacePath,
+                                            "unifiedDiff": ev.unifiedDiff,
+                                            "additions": ev.additions,
+                                            "deletions": ev.deletions
+                                        ]
+                                        if !ev.checkpointId.isEmpty {
+                                            info["checkpointId"] = ev.checkpointId
+                                        }
+                                        NotificationCenter.default.post(
+                                            name: .ollamacOpenCodeDiff,
+                                            object: nil,
+                                            userInfo: info
+                                        )
+                                    },
+                                    onOpenInTerminal: { ev in
+                                        NotificationCenter.default.post(
+                                            name: .ollamacFocusTerminalTab,
+                                            object: nil,
+                                            userInfo: [
+                                                "event": ev,
+                                                "conversationId": activeConvId ?? ""
+                                            ]
+                                        )
+                                    },
                                     onReply: { quoted in
                                         editingMessage = nil
                                         replyTarget = ReplyTarget.make(from: msg, quotedText: quoted)

@@ -36,7 +36,7 @@ final class SplitViewController: NSSplitViewController {
         self.sidebarItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
         self.sidebarItem.titlebarSeparatorStyle = .none
 
-        let chatRoot = ChatPaneView(
+        let detailRoot = DetailContainerView(
             processManager: processManager,
             chatController: chatController,
             settingsStore: settingsStore,
@@ -44,7 +44,7 @@ final class SplitViewController: NSSplitViewController {
             onOpenSettings: onOpenSettings,
             onRestartOllama: onRestartOllama
         )
-        let chatHost = NSHostingController(rootView: chatRoot)
+        let chatHost = NSHostingController(rootView: detailRoot)
         if #available(macOS 13.0, *) {
             chatHost.sizingOptions = []
         }
@@ -80,5 +80,46 @@ final class SplitViewController: NSSplitViewController {
 
     override func toggleSidebar(_ sender: Any?) {
         super.toggleSidebar(sender)
+    }
+}
+
+private struct DetailContainerView: View {
+    @ObservedObject var processManager: OllamaProcessManager
+    @ObservedObject var chatController: ChatController
+    @ObservedObject var settingsStore: OllamaSettingsStore
+    let onOpenModels: () -> Void
+    let onOpenSettings: () -> Void
+    let onRestartOllama: () -> Void
+
+    @StateObject private var codeWorkspaceState = CodeWorkspaceState()
+    @StateObject private var terminalManager = TerminalManager()
+
+    var body: some View {
+        Group {
+            if chatController.activeMode == .code {
+                CodeWorkspaceView(
+                    processManager: processManager,
+                    chatController: chatController,
+                    settingsStore: settingsStore,
+                    workspaceState: codeWorkspaceState,
+                    terminalManager: terminalManager,
+                    onOpenModels: onOpenModels,
+                    onOpenSettings: onOpenSettings,
+                    onRestartOllama: onRestartOllama
+                )
+            } else {
+                ChatPaneView(
+                    processManager: processManager,
+                    chatController: chatController,
+                    settingsStore: settingsStore,
+                    onOpenModels: onOpenModels,
+                    onOpenSettings: onOpenSettings,
+                    onRestartOllama: onRestartOllama
+                )
+            }
+        }
+        .onAppear {
+            terminalManager.bind(to: chatController)
+        }
     }
 }

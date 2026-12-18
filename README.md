@@ -5,8 +5,10 @@ A native macOS GUI for [Ollama](https://ollama.com).
 ## Features
 
 - Clean conversation interface with Light and Dark appearance support
+- Built-in Code mode with file explorer, tabbed syntax-highlighted editor, diff viewer, interactive terminal, and live agent tool cards
+- Per-session command approval policies (`Ask`, `Safe`, `Full Auto`), workspace containment, Git status awareness, and one-click pre-edit file revert
 - Built-in model search, download progress with speed & ETA, unload, and delete
-- Full Ollama runtime and generation controls in Settings (`⌘,`)
+- Full Ollama runtime, generation, and coding-agent controls in Settings (`⌘,`)
 - Multimodal support for photos, videos, PDFs, code, and text files with Quick Look previews
 - Real-time Markdown, syntax-highlighted code blocks, collapsible thinking blocks, and LaTeX math rendering
 - Toggleable Web Access, message replies, text selection quoting, inline rename, pinned chats, full-text search (`⌘F`), and visual Markdown/HTML export (`⇧⌘E`)

@@ -95,6 +95,8 @@ public struct ModelPullState: Equatable, Sendable {
 public enum StreamingPhase: Equatable, Sendable {
     case loadingModel
     case searchingWeb
+    case runningTool(String)
+    case awaitingApproval(String)
     case generating
 }
 
@@ -107,6 +109,7 @@ public final class StreamingSessionState: ObservableObject {
     @Published public var phase: StreamingPhase = .loadingModel
     @Published public var activeModelName: String = ""
     @Published public var webSources: [WebSearchResultItem] = []
+    @Published public var toolEvents: [AgentToolEvent] = []
 
     public init() {}
 }
@@ -164,29 +167,44 @@ public final class ChatController: ObservableObject {
     @Published public var lastError: String?
     @Published public private(set) var webAccessOverrides: [String: Bool] = [:]
     @Published public private(set) var webSourcesByMessageId: [String: [WebSearchResultItem]] = [:]
+    @Published public var activeMode: ConversationMode = .chat
+    @Published public private(set) var toolEventsByMessageId: [String: [AgentToolEvent]] = [:]
+    @Published public private(set) var pendingApprovalsByConversationId: [String: PendingCommandApproval] = [:]
+    @Published public private(set) var workspaceGitStatusByConversationId: [String: GitWorkspaceStatus] = [:]
+    @Published public private(set) var checkpointsRevision: Int = 0
 
     public let store: ChatStore
     public private(set) var client: OllamaClient
     public let attachmentProcessor: AttachmentProcessor
     public let settingsStore: OllamaSettingsStore
+    public let checkpointStore: CheckpointStore
+
+    public var approvalHandlerOverride: (@Sendable (PendingCommandApproval) async -> CommandApprovalResolution)?
+    public var onCommandHandleCreated: (@Sendable (String, String, RunningCommandHandle) -> Void)?
+    public var onCommandOutputSnapshot: (@Sendable (String, String, String) -> Void)?
 
     private var generationTasks: [String: Task<Void, Never>] = [:]
     private var generationRunIds: [String: UUID] = [:]
     private var draftsByConversationId: [String: String] = [:]
     private var stagedAttachmentsByConversationId: [String: [PreparedAttachment]] = [:]
     private var replyTargetsByConversationId: [String: ReplyTarget] = [:]
+    private var pendingApprovalContinuations: [String: CheckedContinuation<CommandApprovalResolution, Never>] = [:]
+    private var sessionAllowedExactByConversationId: [String: Set<String>] = [:]
+    private var sessionAllowedPrefixesByConversationId: [String: Set<String>] = [:]
     private var pullTask: Task<Void, Never>?
 
     public init(
         store: ChatStore,
         client: OllamaClient = OllamaClient(),
         attachmentProcessor: AttachmentProcessor = AttachmentProcessor(),
-        settingsStore: OllamaSettingsStore? = nil
+        settingsStore: OllamaSettingsStore? = nil,
+        checkpointStore: CheckpointStore? = nil
     ) {
         self.store = store
         self.client = client
         self.attachmentProcessor = attachmentProcessor
         self.settingsStore = settingsStore ?? OllamaSettingsStore()
+        self.checkpointStore = checkpointStore ?? CheckpointStore(store: store)
         reloadConversationsFromStore()
     }
 
@@ -257,7 +275,7 @@ public final class ChatController: ObservableObject {
             totalBytes: 0
         )
 
-        let task = Task { [weak self] in
+        let task: Task<Void, Never> = Task { [weak self] in
             guard let self else { return }
             var sampleTimeNs = DispatchTime.now().uptimeNanoseconds
             var sampleBytes: Int64 = 0
@@ -359,24 +377,126 @@ public final class ChatController: ObservableObject {
         }
     }
 
+    public func switchMode(_ mode: ConversationMode) {
+        guard activeMode != mode else { return }
+        activeMode = mode
+        if let selId = selectedConversationId,
+           let sel = conversations.first(where: { $0.id == selId }),
+           sel.mode != mode {
+            selectedConversationId = nil
+            messages = []
+            attachmentsByMessageId = [:]
+        }
+    }
+
+    public func conversations(for mode: ConversationMode) -> [ConversationRecord] {
+        conversations.filter { $0.mode == mode }
+    }
+
+    public func setWorkspacePath(_ path: String, for conversationId: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try store.updateConversationWorkspace(id: conversationId, workspacePath: trimmed)
+            conversations = try store.listConversations()
+            if !trimmed.isEmpty {
+                refreshWorkspaceGitStatus(for: conversationId)
+            } else {
+                workspaceGitStatusByConversationId.removeValue(forKey: conversationId)
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func setApprovalMode(_ mode: CommandApprovalMode, for conversationId: String) {
+        do {
+            try store.updateConversationWorkspace(id: conversationId, approvalMode: mode, updatedAt: 0)
+            conversations = try store.listConversations()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func refreshWorkspaceGitStatus(for conversationId: String) {
+        guard let conv = conversations.first(where: { $0.id == conversationId }),
+              !conv.workspacePath.isEmpty else {
+            workspaceGitStatusByConversationId.removeValue(forKey: conversationId)
+            return
+        }
+        let wsURL = URL(fileURLWithPath: conv.workspacePath)
+        Task { [weak self] in
+            let status = await GitStatusReader.readStatus(workspaceURL: wsURL)
+            self?.workspaceGitStatusByConversationId[conversationId] = status
+        }
+    }
+
+    public func resolvePendingApproval(conversationId: String, resolution: CommandApprovalResolution) {
+        pendingApprovalsByConversationId.removeValue(forKey: conversationId)
+        if let cont = pendingApprovalContinuations.removeValue(forKey: conversationId) {
+            cont.resume(returning: resolution)
+        }
+    }
+
+    public func revertCheckpoint(checkpointId: String, conversationId: String) throws {
+        guard let conv = conversations.first(where: { $0.id == conversationId }),
+              !conv.workspacePath.isEmpty else {
+            throw WorkspaceJailError.invalidWorkspaceRoot("No workspace assigned.")
+        }
+        let cps = try store.listCheckpoints(conversationId: conversationId)
+        guard let target = cps.first(where: { $0.id == checkpointId }) else {
+            throw CheckpointError.backupMissing(checkpointId)
+        }
+        let jail = try WorkspaceJail(rootPath: conv.workspacePath)
+        try checkpointStore.revert(checkpoint: target, jail: jail)
+        checkpointsRevision &+= 1
+        refreshWorkspaceGitStatus(for: conversationId)
+    }
+
+    @discardableResult
+    public func revertTurnCheckpoints(conversationId: String, messageId: String) throws -> [String] {
+        guard let conv = conversations.first(where: { $0.id == conversationId }),
+              !conv.workspacePath.isEmpty else {
+            throw WorkspaceJailError.invalidWorkspaceRoot("No workspace assigned.")
+        }
+        let jail = try WorkspaceJail(rootPath: conv.workspacePath)
+        let reverted = try checkpointStore.revertTurn(conversationId: conversationId, messageId: messageId, jail: jail)
+        checkpointsRevision &+= 1
+        refreshWorkspaceGitStatus(for: conversationId)
+        return reverted
+    }
+
     public func selectConversation(id: String) {
         selectedConversationId = id
-        if let conv = conversations.first(where: { $0.id == id }),
-           !conv.modelName.isEmpty,
-           models.contains(where: { $0.name == conv.modelName }) {
-            selectedModelName = conv.modelName
+        if let conv = conversations.first(where: { $0.id == id }) {
+            activeMode = conv.mode
+            if !conv.modelName.isEmpty, models.contains(where: { $0.name == conv.modelName }) {
+                selectedModelName = conv.modelName
+            }
+            if conv.mode == .code && !conv.workspacePath.isEmpty {
+                refreshWorkspaceGitStatus(for: id)
+            }
         }
         loadMessagesAndAttachments(for: id)
     }
 
     @discardableResult
-    public func createNewConversation(modelName: String? = nil) -> ConversationRecord {
+    public func createNewConversation(
+        modelName: String? = nil,
+        mode: ConversationMode? = nil,
+        workspacePath: String = "",
+        approvalMode: CommandApprovalMode? = nil
+    ) -> ConversationRecord {
         let chosenModel = modelName ?? defaultModelForNewConversation()
+        let chosenMode = mode ?? activeMode
+        let chosenApproval = approvalMode ?? settingsStore.agent.defaultApprovalMode
         let now = Self.nowMs()
         let conv = ConversationRecord(
-            title: "New Chat",
+            title: chosenMode == .code ? "New Coding Session" : "New Chat",
             modelName: chosenModel,
             lastPreview: "",
+            mode: chosenMode,
+            workspacePath: workspacePath,
+            approvalMode: chosenApproval,
             pinned: false,
             createdAt: now,
             updatedAt: now
@@ -384,12 +504,16 @@ public final class ChatController: ObservableObject {
         do {
             try store.upsertConversation(conv)
             conversations = try store.listConversations()
+            activeMode = chosenMode
             selectedConversationId = conv.id
             if !chosenModel.isEmpty {
                 selectedModelName = chosenModel
             }
             messages = []
             attachmentsByMessageId = [:]
+            if chosenMode == .code && !workspacePath.isEmpty {
+                refreshWorkspaceGitStatus(for: conv.id)
+            }
         } catch {
             lastError = error.localizedDescription
         }
@@ -489,6 +613,9 @@ public final class ChatController: ObservableObject {
         if isGenerating(conversationId: id) {
             stopGenerating(conversationId: id)
         }
+        resolvePendingApproval(conversationId: id, resolution: .deny)
+        ActiveProcessRegistry.shared.stopCommands(for: id)
+        checkpointStore.cleanupConversation(conversationId: id)
         streamingStates.removeValue(forKey: id)
         generationRunIds.removeValue(forKey: id)
         generatingConversationIds.remove(id)
@@ -496,6 +623,9 @@ public final class ChatController: ObservableObject {
         stagedAttachmentsByConversationId.removeValue(forKey: id)
         replyTargetsByConversationId.removeValue(forKey: id)
         webAccessOverrides.removeValue(forKey: id)
+        sessionAllowedExactByConversationId.removeValue(forKey: id)
+        sessionAllowedPrefixesByConversationId.removeValue(forKey: id)
+        workspaceGitStatusByConversationId.removeValue(forKey: id)
         do {
             try store.deleteConversation(id: id)
             if selectedConversationId == id {
@@ -1122,10 +1252,14 @@ public final class ChatController: ObservableObject {
             .suffix(2)
             .map(\.content)
 
-        let task = Task { [weak self] in
-            guard let self else { return }
+        let capturedCmdHandleCB = self.onCommandHandleCreated
+        let capturedCmdOutputCB = self.onCommandOutputSnapshot
+        let capturedApprovalOverride = self.approvalHandlerOverride
 
-            var historyPayload = await self.buildChatHistory(
+        let task: Task<Void, Never> = Task { [weak self] in
+            guard let strongSelf = self else { return }
+
+            var historyPayload = await strongSelf.buildChatHistory(
                 for: priorMessages,
                 conversationId: convId,
                 currentMessageId: currentMessageId,
@@ -1134,56 +1268,75 @@ public final class ChatController: ObservableObject {
 
             // Keep at most ONE unified system message strictly at index 0 so templates
             // never mistake trailing instructions or web context for a user prompt.
-            var systemSections: [String] = []
-            if !trimmedSystem.isEmpty {
-                systemSections.append(trimmedSystem)
+            let convRecord = strongSelf.conversations.first(where: { $0.id == convId })
+                ?? (try? strongSelf.store.listConversations().first(where: { $0.id == convId }))
+            let isCodeMode = (convRecord?.mode == .code && !(convRecord?.workspacePath.isEmpty ?? true))
+            var workspaceJail: WorkspaceJail?
+            var workspaceBranch: String?
+            if isCodeMode, let wsPath = convRecord?.workspacePath {
+                do {
+                    workspaceJail = try WorkspaceJail(rootPath: wsPath)
+                    let gitStatus = await GitStatusReader.readStatus(workspaceURL: URL(fileURLWithPath: wsPath))
+                    strongSelf.workspaceGitStatusByConversationId[convId] = gitStatus
+                    workspaceBranch = gitStatus.isRepository ? gitStatus.branch : nil
+                } catch {
+                    strongSelf.lastError = error.localizedDescription
+                }
             }
+            let effectiveApprovalMode = convRecord?.approvalMode ?? strongSelf.settingsStore.agent.defaultApprovalMode
+            let agentSettings = strongSelf.settingsStore.agent
 
             var executedSources: [WebSearchResultItem] = []
             var seenSourceURLs = Set<String>()
+            var fallbackWebPromptBlock: String?
 
-            if !Task.isCancelled, let webQueryText {
-                if modelSupportsTools {
-                    systemSections.append(
-                        """
-                        Web Access Enabled (Today is \(OllamaWebSearch.todayDateString())):
-                        You have access to `web_search` and `fetch_webpage` tools.
-                        Call them only when current events, live facts, URLs, or external lookup are actually needed; otherwise answer directly without calling tools.
-                        When citing tool results, reference sources concisely using [n].
-                        """
-                    )
-                } else if OllamaWebSearch.shouldSearchForNonToolModel(for: webQueryText) {
-                    sessionState.phase = .searchingWeb
-                    if let webContext = await OllamaWebSearch.gatherContext(
-                        for: webQueryText,
-                        recentUserMessages: Array(recentUsers)
-                    ), !Task.isCancelled, !webContext.sources.isEmpty {
-                        for src in webContext.sources {
-                            seenSourceURLs.insert(src.url.lowercased())
-                        }
-                        executedSources = webContext.sources
-                        sessionState.webSources = webContext.sources
-                        self.webSourcesByMessageId[assistantMessage.id] = webContext.sources
-                        systemSections.append(webContext.promptBlock)
+            if !Task.isCancelled, let webQueryText, !modelSupportsTools,
+               OllamaWebSearch.shouldSearchForNonToolModel(for: webQueryText) {
+                sessionState.phase = .searchingWeb
+                if let webContext = await OllamaWebSearch.gatherContext(
+                    for: webQueryText,
+                    recentUserMessages: Array(recentUsers)
+                ), !Task.isCancelled, !webContext.sources.isEmpty {
+                    for src in webContext.sources {
+                        seenSourceURLs.insert(src.url.lowercased())
                     }
+                    executedSources = webContext.sources
+                    sessionState.webSources = webContext.sources
+                    strongSelf.webSourcesByMessageId[assistantMessage.id] = webContext.sources
+                    fallbackWebPromptBlock = webContext.promptBlock
                 }
             }
 
-            if !systemSections.isEmpty {
-                historyPayload.insert(
-                    OllamaChatMessage(role: "system", content: systemSections.joined(separator: "\n\n")),
-                    at: 0
-                )
+            let wsSystemInfo: (rootPath: String, shellPath: String, approvalMode: CommandApprovalMode, gitBranch: String?)? =
+                workspaceJail.map { ($0.rootPath, agentSettings.resolvedShellPath, effectiveApprovalMode, workspaceBranch) }
+
+            if let unifiedSystem = AgentLoop.buildUnifiedSystemMessage(
+                userSystemPrompt: trimmedSystem,
+                workspaceContext: wsSystemInfo,
+                webAccessEnabled: webQueryText != nil,
+                modelSupportsTools: modelSupportsTools,
+                fallbackWebPromptBlock: fallbackWebPromptBlock
+            ) {
+                historyPayload.insert(OllamaChatMessage(role: "system", content: unifiedSystem), at: 0)
             }
 
             if !Task.isCancelled {
-                let isAlreadyLoaded = self.runningModels.contains(where: { $0.name == activeModel })
+                let isAlreadyLoaded = strongSelf.runningModels.contains(where: { $0.name == activeModel })
                 sessionState.phase = isAlreadyLoaded ? .generating : .loadingModel
             }
 
-            let toolsPayload: [[String: Any]] = (webQueryText != nil && modelSupportsTools)
-                ? OllamaWebSearch.ollamaToolDefinitions
-                : []
+            let toolsPayload: [[String: Any]]
+            if modelSupportsTools {
+                if workspaceJail != nil {
+                    toolsPayload = WorkspaceTools.ollamaToolDefinitions(includeWeb: webQueryText != nil)
+                } else if webQueryText != nil {
+                    toolsPayload = OllamaWebSearch.ollamaToolDefinitions
+                } else {
+                    toolsPayload = []
+                }
+            } else {
+                toolsPayload = []
+            }
 
             let mdParser = IncrementalMarkdownParser()
             var accumulatedContent = ""
@@ -1195,16 +1348,109 @@ public final class ChatController: ObservableObject {
             let persistCheckpointNs: UInt64 = 750_000_000
 
             var conversationMessages = historyPayload
-            let maxToolRounds = toolsPayload.isEmpty ? 1 : 3
+            var trackedEvents: [AgentToolEvent] = []
+            var failureGuard = RepeatedFailureGuard(threshold: 3)
+            let maxToolRounds: Int
+            if toolsPayload.isEmpty {
+                maxToolRounds = 1
+            } else if workspaceJail != nil {
+                maxToolRounds = agentSettings.effectiveMaxToolSteps
+            } else {
+                maxToolRounds = 3
+            }
+
+            let upsertEvent: @Sendable (AgentToolEvent) async -> Void = { ev in
+                await MainActor.run {
+                    if let idx = trackedEvents.firstIndex(where: { $0.id == ev.id }) {
+                        trackedEvents[idx] = ev
+                    } else {
+                        trackedEvents.append(ev)
+                    }
+                    sessionState.toolEvents = trackedEvents
+                    strongSelf.toolEventsByMessageId[assistantMessage.id] = trackedEvents
+                    switch ev.status {
+                    case .awaitingApproval:
+                        sessionState.phase = .awaitingApproval(ev.title)
+                    case .running:
+                        if ev.kind == .webSearch || ev.kind == .fetchWebpage {
+                            sessionState.phase = .searchingWeb
+                        } else {
+                            sessionState.phase = .runningTool(ev.title)
+                        }
+                    default:
+                        if ev.status == .completed && (ev.kind == .writeFile || ev.kind == .editFile) {
+                            strongSelf.checkpointsRevision &+= 1
+                            strongSelf.refreshWorkspaceGitStatus(for: convId)
+                        }
+                    }
+                }
+            }
+
+            var workspaceContext: WorkspaceToolContext?
+            if let workspaceJail {
+                workspaceContext = WorkspaceToolContext(
+                    conversationId: convId,
+                    messageId: assistantMessage.id,
+                    jail: workspaceJail,
+                    checkpointStore: strongSelf.checkpointStore,
+                    approvalMode: effectiveApprovalMode,
+                    agentSettings: agentSettings,
+                    onRequestApproval: { req in
+                        if let capturedApprovalOverride {
+                            return await capturedApprovalOverride(req)
+                        }
+                        await MainActor.run {
+                            strongSelf.pendingApprovalsByConversationId[convId] = req
+                            sessionState.phase = .awaitingApproval(req.command)
+                        }
+                        return await withCheckedContinuation { (cont: CheckedContinuation<CommandApprovalResolution, Never>) in
+                            Task { @MainActor in
+                                if Task.isCancelled {
+                                    strongSelf.pendingApprovalsByConversationId.removeValue(forKey: convId)
+                                    cont.resume(returning: .deny)
+                                    return
+                                }
+                                strongSelf.pendingApprovalContinuations[convId] = cont
+                            }
+                        }
+                    },
+                    onSessionAllowExact: { cmd in
+                        await MainActor.run {
+                            _ = strongSelf.sessionAllowedExactByConversationId[convId, default: []].insert(cmd)
+                        }
+                    },
+                    onSessionAllowPrefix: { prefix in
+                        await MainActor.run {
+                            _ = strongSelf.sessionAllowedPrefixesByConversationId[convId, default: []].insert(prefix)
+                        }
+                    },
+                    onReadSessionAllows: {
+                        await MainActor.run {
+                            (
+                                exact: strongSelf.sessionAllowedExactByConversationId[convId] ?? [],
+                                prefixes: strongSelf.sessionAllowedPrefixesByConversationId[convId] ?? []
+                            )
+                        }
+                    },
+                    onEventUpdate: upsertEvent,
+                    onCommandHandle: { eventId, handle in
+                        capturedCmdHandleCB?(convId, eventId, handle)
+                    },
+                    onCommandOutput: { eventId, snapshot in
+                        capturedCmdOutputCB?(convId, eventId, snapshot)
+                    }
+                )
+            }
 
             if !Task.isCancelled {
                 do {
+                    var hitCircuitBreaker = false
                     for round in 0..<maxToolRounds {
-                        if Task.isCancelled { break }
+                        if Task.isCancelled || hitCircuitBreaker { break }
                         var pendingToolCalls: [OllamaToolCall] = []
                         var roundContent = ""
 
-                        for try await event in self.client.streamChat(
+                        for try await event in strongSelf.client.streamChat(
                             model: activeModel,
                             messages: conversationMessages,
                             think: thinkParam,
@@ -1249,7 +1495,7 @@ public final class ChatController: ObservableObject {
                                 }
 
                                 if !done && (nowNs - lastPersistTime >= persistCheckpointNs) {
-                                    try? self.store.updateMessageContent(
+                                    try? strongSelf.store.updateMessageContent(
                                         id: assistantMessage.id,
                                         content: accumulatedContent,
                                         thinking: accumulatedThinking,
@@ -1267,8 +1513,6 @@ public final class ChatController: ObservableObject {
                         }
 
                         sessionState.isWaitingForFirstToken = false
-                        sessionState.phase = .searchingWeb
-
                         conversationMessages.append(
                             OllamaChatMessage(
                                 role: "assistant",
@@ -1279,7 +1523,23 @@ public final class ChatController: ObservableObject {
 
                         for call in pendingToolCalls {
                             if Task.isCancelled { break }
-                            let (toolOutput, newSources) = await OllamaWebSearch.executeToolCall(call)
+                            let toolResultText: String
+                            let didFail: Bool
+                            let newSources: [WebSearchResultItem]
+
+                            if let wsCtx = workspaceContext {
+                                let res = await WorkspaceTools.execute(call: call, context: wsCtx)
+                                toolResultText = res.toolOutput
+                                didFail = res.failed
+                                newSources = res.webSources
+                            } else {
+                                sessionState.phase = .searchingWeb
+                                let (out, sources) = await OllamaWebSearch.executeToolCall(call)
+                                toolResultText = out
+                                didFail = false
+                                newSources = sources
+                            }
+
                             if Task.isCancelled { break }
 
                             for src in newSources {
@@ -1289,15 +1549,24 @@ public final class ChatController: ObservableObject {
                                 executedSources.append(src)
                             }
                             conversationMessages.append(
-                                OllamaChatMessage(role: "tool", content: toolOutput, toolName: call.name)
+                                OllamaChatMessage(role: "tool", content: toolResultText, toolName: call.name)
                             )
+
+                            if failureGuard.record(toolName: call.name, argumentsJSON: call.argumentsJSON, failed: didFail) {
+                                let notice = "\n\n*Stopped automatic tool loop after 3 identical failing calls to `\(call.name)`.*"
+                                accumulatedContent.append(notice)
+                                mdParser.append(notice)
+                                sessionState.blocks = mdParser.blocks
+                                hitCircuitBreaker = true
+                                break
+                            }
                         }
 
                         if !executedSources.isEmpty {
                             let cappedSources = Array(executedSources.prefix(6))
                             executedSources = cappedSources
                             sessionState.webSources = cappedSources
-                            self.webSourcesByMessageId[assistantMessage.id] = cappedSources
+                            strongSelf.webSourcesByMessageId[assistantMessage.id] = cappedSources
                         }
                         if !Task.isCancelled {
                             sessionState.phase = .generating
@@ -1305,21 +1574,31 @@ public final class ChatController: ObservableObject {
                     }
                 } catch {
                     if !Task.isCancelled {
-                        if self.selectedConversationId == convId {
-                            self.lastError = error.localizedDescription
+                        if strongSelf.selectedConversationId == convId {
+                            strongSelf.lastError = error.localizedDescription
                         } else {
-                            self.lastError = "[\(convTitle)] \(error.localizedDescription)"
+                            strongSelf.lastError = "[\(convTitle)] \(error.localizedDescription)"
                         }
                     }
                 }
             }
 
+            if !trackedEvents.isEmpty {
+                let encodedEvents = AgentLoop.encodeToolEvents(trackedEvents)
+                if !encodedEvents.isEmpty {
+                    try? strongSelf.store.updateMessageToolState(id: assistantMessage.id, toolEventsJSON: encodedEvents)
+                }
+            }
+            if workspaceJail != nil {
+                strongSelf.refreshWorkspaceGitStatus(for: convId)
+            }
+
             if executedSources.isEmpty {
                 sessionState.webSources = []
-                self.webSourcesByMessageId.removeValue(forKey: assistantMessage.id)
+                strongSelf.webSourcesByMessageId.removeValue(forKey: assistantMessage.id)
             } else if let encoded = try? JSONEncoder().encode(executedSources),
                       let jsonStr = String(data: encoded, encoding: .utf8) {
-                try? self.store.updateMessageWebSources(id: assistantMessage.id, webSourcesJSON: jsonStr)
+                try? strongSelf.store.updateMessageWebSources(id: assistantMessage.id, webSourcesJSON: jsonStr)
             }
 
             mdParser.finish()
@@ -1336,16 +1615,17 @@ public final class ChatController: ObservableObject {
                 }
             }
 
-            self.finalizeGeneration(
+            strongSelf.finalizeGeneration(
                 convId: convId,
                 runId: runId,
                 assistantMessageId: assistantMessage.id,
                 sessionState: sessionState,
                 finalBlocks: finalBlocks,
                 accumulatedContent: accumulatedContent,
-                persistedThinking: persistedThinking
+                persistedThinking: persistedThinking,
+                hasToolEvents: !trackedEvents.isEmpty
             )
-            await self.refreshRunningModels()
+            await strongSelf.refreshRunningModels()
         }
 
         generationTasks[convId] = task
@@ -1359,14 +1639,15 @@ public final class ChatController: ObservableObject {
         sessionState: StreamingSessionState,
         finalBlocks: [MarkdownBlock],
         accumulatedContent: String,
-        persistedThinking: String
+        persistedThinking: String,
+        hasToolEvents: Bool
     ) {
         sessionState.blocks = finalBlocks
         sessionState.thinking = persistedThinking
         sessionState.isWaitingForFirstToken = false
         sessionState.messageId = nil
 
-        if accumulatedContent.isEmpty && persistedThinking.isEmpty && Task.isCancelled {
+        if accumulatedContent.isEmpty && persistedThinking.isEmpty && !hasToolEvents && Task.isCancelled {
             try? store.deleteMessage(id: assistantMessageId)
         } else {
             try? store.updateMessageContent(
@@ -1396,13 +1677,20 @@ public final class ChatController: ObservableObject {
         guard let targetId = conversationId ?? selectedConversationId else { return }
         generationTasks[targetId]?.cancel()
         generationTasks.removeValue(forKey: targetId)
+        resolvePendingApproval(conversationId: targetId, resolution: .deny)
+        ActiveProcessRegistry.shared.stopCommands(for: targetId)
     }
 
     public func stopAllGenerations() {
+        let approvalIds = Array(pendingApprovalContinuations.keys)
+        for id in approvalIds {
+            resolvePendingApproval(conversationId: id, resolution: .deny)
+        }
         for task in generationTasks.values {
             task.cancel()
         }
         generationTasks.removeAll()
+        ActiveProcessRegistry.shared.stopAll()
     }
 
     // MARK: - Private Helpers
@@ -1420,6 +1708,15 @@ public final class ChatController: ObservableObject {
                     self.webSourcesByMessageId[msg.id] = decoded
                 } else if streamingStates[conversationId]?.messageId != msg.id {
                     self.webSourcesByMessageId.removeValue(forKey: msg.id)
+                }
+
+                if !msg.toolEventsJSON.isEmpty {
+                    let decodedEvents = AgentLoop.decodeToolEvents(msg.toolEventsJSON)
+                    if !decodedEvents.isEmpty {
+                        self.toolEventsByMessageId[msg.id] = decodedEvents
+                    }
+                } else if streamingStates[conversationId]?.messageId != msg.id {
+                    self.toolEventsByMessageId.removeValue(forKey: msg.id)
                 }
             }
             let list = try store.listAttachments(conversationId: conversationId)

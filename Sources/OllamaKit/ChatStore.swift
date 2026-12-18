@@ -1,11 +1,33 @@
 import COllamaStore
 import Foundation
 
+public enum ConversationMode: String, Codable, CaseIterable, Sendable {
+    case chat
+    case code
+}
+
+public enum CommandApprovalMode: String, Codable, CaseIterable, Sendable {
+    case ask
+    case safe
+    case auto
+
+    public var displayName: String {
+        switch self {
+        case .ask: return "Ask"
+        case .safe: return "Safe"
+        case .auto: return "Full Auto"
+        }
+    }
+}
+
 public struct ConversationRecord: Identifiable, Equatable, Sendable {
     public var id: String
     public var title: String
     public var modelName: String
     public var lastPreview: String
+    public var mode: ConversationMode
+    public var workspacePath: String
+    public var approvalMode: CommandApprovalMode
     public var pinned: Bool
     public var createdAt: Int64
     public var updatedAt: Int64
@@ -15,6 +37,9 @@ public struct ConversationRecord: Identifiable, Equatable, Sendable {
         title: String,
         modelName: String,
         lastPreview: String = "",
+        mode: ConversationMode = .chat,
+        workspacePath: String = "",
+        approvalMode: CommandApprovalMode = .safe,
         pinned: Bool = false,
         createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
@@ -23,6 +48,9 @@ public struct ConversationRecord: Identifiable, Equatable, Sendable {
         self.title = title
         self.modelName = modelName
         self.lastPreview = lastPreview
+        self.mode = mode
+        self.workspacePath = workspacePath
+        self.approvalMode = approvalMode
         self.pinned = pinned
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -39,6 +67,9 @@ public struct MessageRecord: Identifiable, Equatable, Sendable {
     public var replyToMessageId: String
     public var replyQuote: String
     public var webSourcesJSON: String
+    public var toolCallsJSON: String
+    public var toolName: String
+    public var toolEventsJSON: String
     public var createdAt: Int64
     public var sequence: Int64
 
@@ -52,6 +83,9 @@ public struct MessageRecord: Identifiable, Equatable, Sendable {
         replyToMessageId: String = "",
         replyQuote: String = "",
         webSourcesJSON: String = "",
+        toolCallsJSON: String = "",
+        toolName: String = "",
+        toolEventsJSON: String = "",
         createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         sequence: Int64
     ) {
@@ -64,8 +98,42 @@ public struct MessageRecord: Identifiable, Equatable, Sendable {
         self.replyToMessageId = replyToMessageId
         self.replyQuote = replyQuote
         self.webSourcesJSON = webSourcesJSON
+        self.toolCallsJSON = toolCallsJSON
+        self.toolName = toolName
+        self.toolEventsJSON = toolEventsJSON
         self.createdAt = createdAt
         self.sequence = sequence
+    }
+}
+
+public struct FileCheckpointRecord: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var conversationId: String
+    public var messageId: String
+    public var relPath: String
+    public var backupPath: String
+    public var existed: Bool
+    public var originalSize: Int64
+    public var createdAt: Int64
+
+    public init(
+        id: String = UUID().uuidString,
+        conversationId: String,
+        messageId: String,
+        relPath: String,
+        backupPath: String = "",
+        existed: Bool,
+        originalSize: Int64 = 0,
+        createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        self.id = id
+        self.conversationId = conversationId
+        self.messageId = messageId
+        self.relPath = relPath
+        self.backupPath = backupPath
+        self.existed = existed
+        self.originalSize = originalSize
+        self.createdAt = createdAt
     }
 }
 
@@ -208,16 +276,25 @@ public final class ChatStore: @unchecked Sendable {
             conversation.modelName,
             conversation.lastPreview
         ) { idPtr, titlePtr, modelPtr, previewPtr in
-            var c = ollamac_conversation_t(
-                id: UnsafeMutablePointer(mutating: idPtr),
-                title: UnsafeMutablePointer(mutating: titlePtr),
-                model_name: UnsafeMutablePointer(mutating: modelPtr),
-                last_preview: UnsafeMutablePointer(mutating: previewPtr),
-                pinned: conversation.pinned ? 1 : 0,
-                created_at: conversation.createdAt,
-                updated_at: conversation.updatedAt
-            )
-            return ollamac_store_upsert_conversation(handle, &c)
+            conversation.mode.rawValue.withCString { modePtr in
+                conversation.workspacePath.withCString { workspacePtr in
+                    conversation.approvalMode.rawValue.withCString { approvalPtr in
+                        var c = ollamac_conversation_t(
+                            id: UnsafeMutablePointer(mutating: idPtr),
+                            title: UnsafeMutablePointer(mutating: titlePtr),
+                            model_name: UnsafeMutablePointer(mutating: modelPtr),
+                            last_preview: UnsafeMutablePointer(mutating: previewPtr),
+                            mode: UnsafeMutablePointer(mutating: modePtr),
+                            workspace_path: UnsafeMutablePointer(mutating: workspacePtr),
+                            approval_mode: UnsafeMutablePointer(mutating: approvalPtr),
+                            pinned: conversation.pinned ? 1 : 0,
+                            created_at: conversation.createdAt,
+                            updated_at: conversation.updatedAt
+                        )
+                        return ollamac_store_upsert_conversation(handle, &c)
+                    }
+                }
+            }
         }
         if rc != 0 {
             throw ChatStoreError.operationFailed("Failed to upsert conversation.")
@@ -255,6 +332,34 @@ public final class ChatStore: @unchecked Sendable {
         }
     }
 
+    public func updateConversationWorkspace(
+        id: String,
+        mode: ConversationMode? = nil,
+        workspacePath: String? = nil,
+        approvalMode: CommandApprovalMode? = nil,
+        updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws {
+        let rc: Int32 = id.withCString { idPtr in
+            withOptionalCString(mode?.rawValue) { modePtr in
+                withOptionalCString(workspacePath) { wsPtr in
+                    withOptionalCString(approvalMode?.rawValue) { approvalPtr in
+                        ollamac_store_update_conversation_workspace(
+                            handle,
+                            idPtr,
+                            modePtr,
+                            wsPtr,
+                            approvalPtr,
+                            updatedAt
+                        )
+                    }
+                }
+            }
+        }
+        if rc != 0 {
+            throw ChatStoreError.operationFailed("Failed to update conversation workspace.")
+        }
+    }
+
     public func deleteConversation(id: String) throws {
         let rc = id.withCString { ollamac_store_delete_conversation(handle, $0) }
         if rc != 0 {
@@ -274,11 +379,16 @@ public final class ChatStore: @unchecked Sendable {
         guard let itemsPtr, count > 0 else { return [] }
         return (0..<count).map { idx in
             let item = itemsPtr[idx]
+            let modeStr = item.mode.map { String(cString: $0) } ?? "chat"
+            let approvalStr = item.approval_mode.map { String(cString: $0) } ?? "safe"
             return ConversationRecord(
                 id: String(cString: item.id),
                 title: String(cString: item.title),
                 modelName: String(cString: item.model_name),
                 lastPreview: String(cString: item.last_preview),
+                mode: ConversationMode(rawValue: modeStr) ?? .chat,
+                workspacePath: item.workspace_path.map { String(cString: $0) } ?? "",
+                approvalMode: CommandApprovalMode(rawValue: approvalStr) ?? .safe,
                 pinned: item.pinned != 0,
                 createdAt: item.created_at,
                 updatedAt: item.updated_at
@@ -297,25 +407,31 @@ public final class ChatStore: @unchecked Sendable {
             message.thinking,
             message.modelName
         ) { idPtr, convPtr, rolePtr, contentPtr, thinkingPtr, modelPtr in
-            message.replyToMessageId.withCString { replyIdPtr in
-                message.replyQuote.withCString { replyQuotePtr in
-                    message.webSourcesJSON.withCString { webSourcesPtr in
-                        var m = ollamac_message_t(
-                            id: UnsafeMutablePointer(mutating: idPtr),
-                            conversation_id: UnsafeMutablePointer(mutating: convPtr),
-                            role: UnsafeMutablePointer(mutating: rolePtr),
-                            content: UnsafeMutablePointer(mutating: contentPtr),
-                            thinking: UnsafeMutablePointer(mutating: thinkingPtr),
-                            model_name: UnsafeMutablePointer(mutating: modelPtr),
-                            reply_to_message_id: UnsafeMutablePointer(mutating: replyIdPtr),
-                            reply_quote: UnsafeMutablePointer(mutating: replyQuotePtr),
-                            web_sources_json: UnsafeMutablePointer(mutating: webSourcesPtr),
-                            created_at: message.createdAt,
-                            sequence: message.sequence
-                        )
-                        return ollamac_store_insert_message(handle, &m)
-                    }
-                }
+            withCStrings(
+                message.replyToMessageId,
+                message.replyQuote,
+                message.webSourcesJSON,
+                message.toolCallsJSON,
+                message.toolName,
+                message.toolEventsJSON
+            ) { replyIdPtr, replyQuotePtr, webSourcesPtr, toolCallsPtr, toolNamePtr, toolEventsPtr in
+                var m = ollamac_message_t(
+                    id: UnsafeMutablePointer(mutating: idPtr),
+                    conversation_id: UnsafeMutablePointer(mutating: convPtr),
+                    role: UnsafeMutablePointer(mutating: rolePtr),
+                    content: UnsafeMutablePointer(mutating: contentPtr),
+                    thinking: UnsafeMutablePointer(mutating: thinkingPtr),
+                    model_name: UnsafeMutablePointer(mutating: modelPtr),
+                    reply_to_message_id: UnsafeMutablePointer(mutating: replyIdPtr),
+                    reply_quote: UnsafeMutablePointer(mutating: replyQuotePtr),
+                    web_sources_json: UnsafeMutablePointer(mutating: webSourcesPtr),
+                    tool_calls_json: UnsafeMutablePointer(mutating: toolCallsPtr),
+                    tool_name: UnsafeMutablePointer(mutating: toolNamePtr),
+                    tool_events_json: UnsafeMutablePointer(mutating: toolEventsPtr),
+                    created_at: message.createdAt,
+                    sequence: message.sequence
+                )
+                return ollamac_store_insert_message(handle, &m)
             }
         }
         if rc != 0 {
@@ -345,6 +461,26 @@ public final class ChatStore: @unchecked Sendable {
         }
         if rc != 0 {
             throw ChatStoreError.operationFailed("Failed to update message web sources.")
+        }
+    }
+
+    public func updateMessageToolState(
+        id: String,
+        toolCallsJSON: String? = nil,
+        toolName: String? = nil,
+        toolEventsJSON: String? = nil
+    ) throws {
+        let rc = id.withCString { idPtr in
+            withOptionalCString(toolCallsJSON) { callsPtr in
+                withOptionalCString(toolName) { namePtr in
+                    withOptionalCString(toolEventsJSON) { eventsPtr in
+                        ollamac_store_update_message_tool_state(handle, idPtr, callsPtr, namePtr, eventsPtr)
+                    }
+                }
+            }
+        }
+        if rc != 0 {
+            throw ChatStoreError.operationFailed("Failed to update message tool state.")
         }
     }
 
@@ -379,8 +515,94 @@ public final class ChatStore: @unchecked Sendable {
                 replyToMessageId: String(cString: item.reply_to_message_id),
                 replyQuote: String(cString: item.reply_quote),
                 webSourcesJSON: String(cString: item.web_sources_json),
+                toolCallsJSON: item.tool_calls_json.map { String(cString: $0) } ?? "",
+                toolName: item.tool_name.map { String(cString: $0) } ?? "",
+                toolEventsJSON: item.tool_events_json.map { String(cString: $0) } ?? "",
                 createdAt: item.created_at,
                 sequence: item.sequence
+            )
+        }
+    }
+
+    // MARK: - File Checkpoints
+
+    public func insertCheckpoint(_ checkpoint: FileCheckpointRecord) throws {
+        let rc: Int32 = withCStrings(
+            checkpoint.id,
+            checkpoint.conversationId,
+            checkpoint.messageId,
+            checkpoint.relPath
+        ) { idPtr, convPtr, msgPtr, relPtr in
+            checkpoint.backupPath.withCString { backupPtr in
+                var cp = ollamac_file_checkpoint_t(
+                    id: UnsafeMutablePointer(mutating: idPtr),
+                    conversation_id: UnsafeMutablePointer(mutating: convPtr),
+                    message_id: UnsafeMutablePointer(mutating: msgPtr),
+                    rel_path: UnsafeMutablePointer(mutating: relPtr),
+                    backup_path: UnsafeMutablePointer(mutating: backupPtr),
+                    existed: checkpoint.existed ? 1 : 0,
+                    original_size: checkpoint.originalSize,
+                    created_at: checkpoint.createdAt
+                )
+                return ollamac_store_insert_checkpoint(handle, &cp)
+            }
+        }
+        if rc != 0 {
+            throw ChatStoreError.operationFailed("Failed to insert file checkpoint.")
+        }
+    }
+
+    public func listCheckpoints(conversationId: String) throws -> [FileCheckpointRecord] {
+        var itemsPtr: UnsafeMutablePointer<ollamac_file_checkpoint_t>?
+        var count: Int = 0
+        let rc = conversationId.withCString { convPtr in
+            ollamac_store_list_checkpoints_for_conversation(handle, convPtr, &itemsPtr, &count)
+        }
+        guard rc == 0 else {
+            throw ChatStoreError.operationFailed("Failed to list file checkpoints.")
+        }
+        defer { ollamac_store_free_checkpoints(itemsPtr, count) }
+        return Self.decodeCheckpoints(itemsPtr: itemsPtr, count: count)
+    }
+
+    public func listCheckpoints(conversationId: String, messageId: String) throws -> [FileCheckpointRecord] {
+        var itemsPtr: UnsafeMutablePointer<ollamac_file_checkpoint_t>?
+        var count: Int = 0
+        let rc = conversationId.withCString { convPtr in
+            messageId.withCString { msgPtr in
+                ollamac_store_list_checkpoints_for_message(handle, convPtr, msgPtr, &itemsPtr, &count)
+            }
+        }
+        guard rc == 0 else {
+            throw ChatStoreError.operationFailed("Failed to list message checkpoints.")
+        }
+        defer { ollamac_store_free_checkpoints(itemsPtr, count) }
+        return Self.decodeCheckpoints(itemsPtr: itemsPtr, count: count)
+    }
+
+    public func deleteCheckpoint(id: String) throws {
+        let rc = id.withCString { ollamac_store_delete_checkpoint(handle, $0) }
+        if rc != 0 {
+            throw ChatStoreError.operationFailed("Failed to delete file checkpoint.")
+        }
+    }
+
+    private static func decodeCheckpoints(
+        itemsPtr: UnsafeMutablePointer<ollamac_file_checkpoint_t>?,
+        count: Int
+    ) -> [FileCheckpointRecord] {
+        guard let itemsPtr, count > 0 else { return [] }
+        return (0..<count).map { idx in
+            let item = itemsPtr[idx]
+            return FileCheckpointRecord(
+                id: String(cString: item.id),
+                conversationId: String(cString: item.conversation_id),
+                messageId: String(cString: item.message_id),
+                relPath: String(cString: item.rel_path),
+                backupPath: String(cString: item.backup_path),
+                existed: item.existed != 0,
+                originalSize: item.original_size,
+                createdAt: item.created_at
             )
         }
     }

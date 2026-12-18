@@ -16,7 +16,8 @@ struct SettingsView: View {
             Picker("", selection: $selectedTab) {
                 Text("General").tag(0)
                 Text("Generation").tag(1)
-                Text("Server & Hardware").tag(2)
+                Text("Agent").tag(2)
+                Text("Server & Hardware").tag(3)
             }
             .pickerStyle(SegmentedPickerStyle())
             .padding(.horizontal, 20)
@@ -32,6 +33,8 @@ struct SettingsView: View {
                         generalTab
                     case 1:
                         generationTab
+                    case 2:
+                        agentTab
                     default:
                         serverTab
                     }
@@ -47,7 +50,7 @@ struct SettingsView: View {
                     AppearanceManager.apply(settingsStore.appearance)
                 }
                 Spacer()
-                if selectedTab == 2 {
+                if selectedTab == 3 {
                     Button("Restart Ollama to Apply", action: onRestartOllama)
                 }
             }
@@ -410,4 +413,70 @@ struct SettingsView: View {
             }
         }
     }
+
+    private var agentTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Defaults for new Code mode conversations. Each chat can switch approval mode independently.")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button("Reset Agent") {
+                    settingsStore.resetAgentToDefaults()
+                }
+                .font(.system(size: 11.5))
+            }
+
+            sectionBox("Command Approvals") {
+                Picker("Default Policy", selection: $settingsStore.agent.defaultApprovalMode) {
+                    ForEach(CommandApprovalMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(SegmentedPickerStyle())
+
+                Text("Ask prompts before every command. Safe auto-approves simple read, inspection, build, and test commands while prompting for chaining or destructive operations. Full Auto runs commands without prompting.")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
+            sectionBox("Shell & Execution") {
+                pathRow(
+                    label: "Default Shell",
+                    value: $settingsStore.agent.defaultShell,
+                    fallbackPlaceholder: "Auto ($SHELL / /bin/zsh)",
+                    chooseDirectories: false
+                )
+                HStack {
+                    Text("Command Timeout (seconds)")
+                    Spacer()
+                    TextField("120", value: $settingsStore.agent.commandTimeoutSeconds, formatter: Self.intFormatter)
+                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                        .frame(width: 90)
+                }
+                HStack {
+                    Text("Max Tool Steps per Turn")
+                    Spacer()
+                    TextField("25", value: $settingsStore.agent.maxToolSteps, formatter: Self.intFormatter)
+                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                        .frame(width: 90)
+                }
+                HStack {
+                    Text("Model Output Cap (bytes)")
+                    Spacer()
+                    TextField("16384", value: $settingsStore.agent.maxModelOutputBytes, formatter: Self.intFormatter)
+                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                        .frame(width: 90)
+                }
+            }
+        }
+    }
+
+    private static let intFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .none
+        f.allowsFloats = false
+        f.minimum = 1
+        return f
+    }()
 }

@@ -25,6 +25,38 @@ int ollamac_proc_pid_is_alive(pid_t pid);
 /// then escalates to SIGKILL. Returns 0 when no process in the group remains, or -1 on error.
 int ollamac_proc_terminate_pgid(pid_t pgid, int grace_ms);
 
+/// Spawns `shell_path -c command` in its own new POSIX process group (`pgid == pid`).
+/// Captures stdout and stderr into non-blocking, close-on-exec pipe fds returned to the caller.
+/// Returns 0 on success, or -1 on error.
+int ollamac_proc_spawn_pgid(
+    const char *shell_path,
+    const char *command,
+    const char *cwd,
+    const char *const *envp,
+    pid_t *out_pid,
+    int *out_stdout_fd,
+    int *out_stderr_fd
+);
+
+/// Spawns an interactive login shell attached to a new pseudo-terminal (`pgid == pid`).
+/// Returns 0 on success and populates `out_pid` and non-blocking `out_master_fd`, or -1 on error.
+int ollamac_proc_spawn_pty(
+    const char *shell_path,
+    const char *cwd,
+    const char *const *envp,
+    int rows,
+    int cols,
+    pid_t *out_pid,
+    int *out_master_fd
+);
+
+/// Updates the window size of a PTY master fd via TIOCSWINSZ.
+int ollamac_proc_pty_resize(int master_fd, int rows, int cols);
+
+/// Non-blocking waitpid check. Returns 1 if exited (storing normalized exit code in `out_exit_code`),
+/// 0 if still running, or -1 on error.
+int ollamac_proc_wait_pid_noblock(pid_t pid, int *out_exit_code);
+
 /// Terminates all matched Ollama processes (excluding `exclude_pid` if > 0) with SIGTERM
 /// up to `grace_ms`, then SIGKILL. Returns 0 when zero remain, or -1 if any remain.
 int ollamac_proc_terminate_all_ollama(int grace_ms, pid_t exclude_pid);

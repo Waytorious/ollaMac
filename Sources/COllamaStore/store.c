@@ -126,15 +126,18 @@ static void make_preview(const char *content, const char *thinking, char *out_bu
     out_buf[j] = '\0';
 }
 
-static int ensure_message_column(
+static int ensure_table_column(
     sqlite3 *db,
+    const char *table_name,
     const char *col_name,
     const char *col_def,
     char *err_buf,
     size_t err_size
 ) {
+    char pragma_sql[128];
+    snprintf(pragma_sql, sizeof(pragma_sql), "PRAGMA table_info(%s);", table_name);
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, "PRAGMA table_info(messages);", -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, pragma_sql, -1, &stmt, NULL) != SQLITE_OK) {
         write_err(err_buf, err_size, sqlite3_errmsg(db));
         return -1;
     }
@@ -151,7 +154,7 @@ static int ensure_message_column(
         return 0;
     }
     char sql[256];
-    snprintf(sql, sizeof(sql), "ALTER TABLE messages ADD COLUMN %s %s;", col_name, col_def);
+    snprintf(sql, sizeof(sql), "ALTER TABLE %s ADD COLUMN %s %s;", table_name, col_name, col_def);
     return exec_sql(db, sql, err_buf, err_size);
 }
 
@@ -210,6 +213,17 @@ static int init_schema(sqlite3 *db, char *err_buf, size_t err_size) {
         "    quantization TEXT NOT NULL DEFAULT '',"
         "    updated_at INTEGER NOT NULL"
         ");"
+        "CREATE TABLE IF NOT EXISTS file_checkpoints ("
+        "    id TEXT PRIMARY KEY,"
+        "    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,"
+        "    message_id TEXT NOT NULL,"
+        "    rel_path TEXT NOT NULL,"
+        "    existed INTEGER NOT NULL DEFAULT 0,"
+        "    backup_path TEXT NOT NULL DEFAULT '',"
+        "    original_size INTEGER NOT NULL DEFAULT 0,"
+        "    created_at INTEGER NOT NULL"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_checkpoints_conv_msg ON file_checkpoints(conversation_id, message_id, created_at);"
         "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5("
         "    message_id UNINDEXED,"
         "    conversation_id UNINDEXED,"
@@ -218,10 +232,16 @@ static int init_schema(sqlite3 *db, char *err_buf, size_t err_size) {
         ");";
 
     if (exec_sql(db, kSchemaSQL, err_buf, err_size) != 0) return -1;
-    if (ensure_message_column(db, "reply_to_message_id", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
-    if (ensure_message_column(db, "reply_quote", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
-    if (ensure_message_column(db, "web_sources_json", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
-    return exec_sql(db, "PRAGMA user_version = 3;", err_buf, err_size);
+    if (ensure_table_column(db, "conversations", "mode", "TEXT NOT NULL DEFAULT 'chat'", err_buf, err_size) != 0) return -1;
+    if (ensure_table_column(db, "conversations", "workspace_path", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
+    if (ensure_table_column(db, "conversations", "approval_mode", "TEXT NOT NULL DEFAULT 'safe'", err_buf, err_size) != 0) return -1;
+    if (ensure_table_column(db, "messages", "reply_to_message_id", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
+    if (ensure_table_column(db, "messages", "reply_quote", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
+    if (ensure_table_column(db, "messages", "web_sources_json", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
+    if (ensure_table_column(db, "messages", "tool_calls_json", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
+    if (ensure_table_column(db, "messages", "tool_name", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
+    if (ensure_table_column(db, "messages", "tool_events_json", "TEXT NOT NULL DEFAULT ''", err_buf, err_size) != 0) return -1;
+    return exec_sql(db, "PRAGMA user_version = 4;", err_buf, err_size);
 }
 
 ollamac_store_t *ollamac_store_open(const char *db_path, char *err_buf, size_t err_size) {
@@ -279,14 +299,17 @@ int ollamac_store_upsert_conversation(ollamac_store_t *store, const ollamac_conv
     }
 
     static const char *sql =
-        "INSERT INTO conversations (id, title, model_name, pinned, created_at, updated_at, last_preview) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) "
+        "INSERT INTO conversations (id, title, model_name, pinned, created_at, updated_at, last_preview, mode, workspace_path, approval_mode) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) "
         "ON CONFLICT(id) DO UPDATE SET "
         "    title = excluded.title,"
         "    model_name = excluded.model_name,"
         "    pinned = excluded.pinned,"
         "    updated_at = excluded.updated_at,"
-        "    last_preview = excluded.last_preview;";
+        "    last_preview = excluded.last_preview,"
+        "    mode = excluded.mode,"
+        "    workspace_path = excluded.workspace_path,"
+        "    approval_mode = excluded.approval_mode;";
 
     pthread_mutex_lock(&store->mu);
     sqlite3_stmt *stmt = NULL;
@@ -296,6 +319,9 @@ int ollamac_store_upsert_conversation(ollamac_store_t *store, const ollamac_conv
         return -1;
     }
 
+    const char *mode = (conv->mode && conv->mode[0] != '\0') ? conv->mode : "chat";
+    const char *approval = (conv->approval_mode && conv->approval_mode[0] != '\0') ? conv->approval_mode : "safe";
+
     sqlite3_bind_text(stmt, 1, conv->id, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, nonnull_str(conv->title), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, nonnull_str(conv->model_name), -1, SQLITE_TRANSIENT);
@@ -303,6 +329,9 @@ int ollamac_store_upsert_conversation(ollamac_store_t *store, const ollamac_conv
     sqlite3_bind_int64(stmt, 5, conv->created_at);
     sqlite3_bind_int64(stmt, 6, conv->updated_at);
     sqlite3_bind_text(stmt, 7, nonnull_str(conv->last_preview), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, mode, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 9, nonnull_str(conv->workspace_path), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 10, approval, -1, SQLITE_TRANSIENT);
 
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -357,6 +386,56 @@ int ollamac_store_update_conversation(
         sqlite3_bind_null(stmt, 5);
     }
     sqlite3_bind_int64(stmt, 6, updated_at);
+
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&store->mu);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int ollamac_store_update_conversation_workspace(
+    ollamac_store_t *store,
+    const char *id,
+    const char *mode_or_null,
+    const char *workspace_path_or_null,
+    const char *approval_mode_or_null,
+    int64_t updated_at
+) {
+    if (!store || !id || id[0] == '\0') {
+        return -1;
+    }
+
+    static const char *sql =
+        "UPDATE conversations SET "
+        "    mode = COALESCE(?2, mode),"
+        "    workspace_path = COALESCE(?3, workspace_path),"
+        "    approval_mode = COALESCE(?4, approval_mode),"
+        "    updated_at = CASE WHEN ?5 > 0 THEN ?5 ELSE updated_at END "
+        "WHERE id = ?1;";
+
+    pthread_mutex_lock(&store->mu);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+    if (mode_or_null) {
+        sqlite3_bind_text(stmt, 2, mode_or_null, -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 2);
+    }
+    if (workspace_path_or_null) {
+        sqlite3_bind_text(stmt, 3, workspace_path_or_null, -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 3);
+    }
+    if (approval_mode_or_null) {
+        sqlite3_bind_text(stmt, 4, approval_mode_or_null, -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 4);
+    }
+    sqlite3_bind_int64(stmt, 5, updated_at);
 
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -422,7 +501,7 @@ int ollamac_store_list_conversations(
     *out_count = 0;
 
     static const char *sql =
-        "SELECT id, title, model_name, pinned, created_at, updated_at, last_preview "
+        "SELECT id, title, model_name, pinned, created_at, updated_at, last_preview, mode, workspace_path, approval_mode "
         "FROM conversations "
         "ORDER BY pinned DESC, updated_at DESC, created_at DESC;";
 
@@ -459,6 +538,9 @@ int ollamac_store_list_conversations(
         c->created_at = sqlite3_column_int64(stmt, 4);
         c->updated_at = sqlite3_column_int64(stmt, 5);
         c->last_preview = dup_col_text(stmt, 6);
+        c->mode = dup_col_text(stmt, 7);
+        c->workspace_path = dup_col_text(stmt, 8);
+        c->approval_mode = dup_col_text(stmt, 9);
     }
 
     sqlite3_finalize(stmt);
@@ -483,6 +565,9 @@ void ollamac_store_free_conversations(ollamac_conversation_t *items, size_t coun
         free(items[i].title);
         free(items[i].model_name);
         free(items[i].last_preview);
+        free(items[i].mode);
+        free(items[i].workspace_path);
+        free(items[i].approval_mode);
     }
     free(items);
 }
@@ -536,8 +621,8 @@ int ollamac_store_insert_message(ollamac_store_t *store, const ollamac_message_t
     }
 
     static const char *ins_sql =
-        "INSERT INTO messages (id, conversation_id, role, content, thinking, model_name, reply_to_message_id, reply_quote, web_sources_json, created_at, sequence) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);";
+        "INSERT INTO messages (id, conversation_id, role, content, thinking, model_name, reply_to_message_id, reply_quote, web_sources_json, tool_calls_json, tool_name, tool_events_json, created_at, sequence) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);";
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(store->db, ins_sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -555,8 +640,11 @@ int ollamac_store_insert_message(ollamac_store_t *store, const ollamac_message_t
     sqlite3_bind_text(stmt, 7, nonnull_str(msg->reply_to_message_id), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 8, nonnull_str(msg->reply_quote), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 9, nonnull_str(msg->web_sources_json), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 10, msg->created_at);
-    sqlite3_bind_int64(stmt, 11, msg->sequence);
+    sqlite3_bind_text(stmt, 10, nonnull_str(msg->tool_calls_json), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 11, nonnull_str(msg->tool_name), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 12, nonnull_str(msg->tool_events_json), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 13, msg->created_at);
+    sqlite3_bind_int64(stmt, 14, msg->sequence);
 
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -744,6 +832,51 @@ int ollamac_store_update_message_web_sources(
     return rc == SQLITE_DONE ? 0 : -1;
 }
 
+int ollamac_store_update_message_tool_state(
+    ollamac_store_t *store,
+    const char *id,
+    const char *tool_calls_json_or_null,
+    const char *tool_name_or_null,
+    const char *tool_events_json_or_null
+) {
+    if (!store || !id || id[0] == '\0') {
+        return -1;
+    }
+    static const char *sql =
+        "UPDATE messages SET "
+        "    tool_calls_json = COALESCE(?2, tool_calls_json),"
+        "    tool_name = COALESCE(?3, tool_name),"
+        "    tool_events_json = COALESCE(?4, tool_events_json) "
+        "WHERE id = ?1;";
+
+    pthread_mutex_lock(&store->mu);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+    if (tool_calls_json_or_null) {
+        sqlite3_bind_text(stmt, 2, tool_calls_json_or_null, -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 2);
+    }
+    if (tool_name_or_null) {
+        sqlite3_bind_text(stmt, 3, tool_name_or_null, -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 3);
+    }
+    if (tool_events_json_or_null) {
+        sqlite3_bind_text(stmt, 4, tool_events_json_or_null, -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 4);
+    }
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&store->mu);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
 int ollamac_store_delete_message(ollamac_store_t *store, const char *id) {
     if (!store || !id || id[0] == '\0') {
         return -1;
@@ -803,7 +936,7 @@ int ollamac_store_list_messages(
     *out_count = 0;
 
     static const char *sql =
-        "SELECT id, conversation_id, role, content, thinking, model_name, reply_to_message_id, reply_quote, web_sources_json, created_at, sequence "
+        "SELECT id, conversation_id, role, content, thinking, model_name, reply_to_message_id, reply_quote, web_sources_json, tool_calls_json, tool_name, tool_events_json, created_at, sequence "
         "FROM messages "
         "WHERE conversation_id = ?1 "
         "ORDER BY sequence ASC, created_at ASC;";
@@ -844,8 +977,11 @@ int ollamac_store_list_messages(
         m->reply_to_message_id = dup_col_text(stmt, 6);
         m->reply_quote = dup_col_text(stmt, 7);
         m->web_sources_json = dup_col_text(stmt, 8);
-        m->created_at = sqlite3_column_int64(stmt, 9);
-        m->sequence = sqlite3_column_int64(stmt, 10);
+        m->tool_calls_json = dup_col_text(stmt, 9);
+        m->tool_name = dup_col_text(stmt, 10);
+        m->tool_events_json = dup_col_text(stmt, 11);
+        m->created_at = sqlite3_column_int64(stmt, 12);
+        m->sequence = sqlite3_column_int64(stmt, 13);
     }
 
     sqlite3_finalize(stmt);
@@ -875,6 +1011,164 @@ void ollamac_store_free_messages(ollamac_message_t *items, size_t count) {
         free(items[i].reply_to_message_id);
         free(items[i].reply_quote);
         free(items[i].web_sources_json);
+        free(items[i].tool_calls_json);
+        free(items[i].tool_name);
+        free(items[i].tool_events_json);
+    }
+    free(items);
+}
+
+/* --- File Checkpoints --- */
+
+static int list_checkpoints_impl(
+    ollamac_store_t *store,
+    const char *conversation_id,
+    const char *message_id_or_null,
+    ollamac_file_checkpoint_t **out_items,
+    size_t *out_count
+) {
+    if (!store || !conversation_id || !out_items || !out_count) {
+        return -1;
+    }
+    *out_items = NULL;
+    *out_count = 0;
+
+    const char *sql = message_id_or_null
+        ? "SELECT id, conversation_id, message_id, rel_path, backup_path, existed, original_size, created_at "
+          "FROM file_checkpoints WHERE conversation_id = ?1 AND message_id = ?2 ORDER BY created_at DESC, rowid DESC;"
+        : "SELECT id, conversation_id, message_id, rel_path, backup_path, existed, original_size, created_at "
+          "FROM file_checkpoints WHERE conversation_id = ?1 ORDER BY created_at DESC, rowid DESC;";
+
+    pthread_mutex_lock(&store->mu);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, conversation_id, -1, SQLITE_TRANSIENT);
+    if (message_id_or_null) {
+        sqlite3_bind_text(stmt, 2, message_id_or_null, -1, SQLITE_TRANSIENT);
+    }
+
+    size_t cap = 0;
+    size_t count = 0;
+    ollamac_file_checkpoint_t *items = NULL;
+    int rc;
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (count == cap) {
+            size_t new_cap = cap ? cap * 2 : 16;
+            ollamac_file_checkpoint_t *grown = (ollamac_file_checkpoint_t *)realloc(items, new_cap * sizeof(*items));
+            if (!grown) {
+                sqlite3_finalize(stmt);
+                pthread_mutex_unlock(&store->mu);
+                ollamac_store_free_checkpoints(items, count);
+                return -1;
+            }
+            items = grown;
+            cap = new_cap;
+        }
+        ollamac_file_checkpoint_t *cp = &items[count++];
+        cp->id = dup_col_text(stmt, 0);
+        cp->conversation_id = dup_col_text(stmt, 1);
+        cp->message_id = dup_col_text(stmt, 2);
+        cp->rel_path = dup_col_text(stmt, 3);
+        cp->backup_path = dup_col_text(stmt, 4);
+        cp->existed = sqlite3_column_int(stmt, 5) != 0 ? 1 : 0;
+        cp->original_size = sqlite3_column_int64(stmt, 6);
+        cp->created_at = sqlite3_column_int64(stmt, 7);
+    }
+
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&store->mu);
+
+    if (rc != SQLITE_DONE) {
+        ollamac_store_free_checkpoints(items, count);
+        return -1;
+    }
+    *out_items = items;
+    *out_count = count;
+    return 0;
+}
+
+int ollamac_store_insert_checkpoint(ollamac_store_t *store, const ollamac_file_checkpoint_t *cp) {
+    if (!store || !cp || !cp->id || cp->id[0] == '\0' || !cp->conversation_id || !cp->message_id) {
+        return -1;
+    }
+    static const char *sql =
+        "INSERT INTO file_checkpoints (id, conversation_id, message_id, rel_path, backup_path, existed, original_size, created_at) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);";
+
+    pthread_mutex_lock(&store->mu);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, cp->id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, cp->conversation_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, cp->message_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, nonnull_str(cp->rel_path), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, nonnull_str(cp->backup_path), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 6, cp->existed ? 1 : 0);
+    sqlite3_bind_int64(stmt, 7, cp->original_size);
+    sqlite3_bind_int64(stmt, 8, cp->created_at);
+
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&store->mu);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int ollamac_store_list_checkpoints_for_conversation(
+    ollamac_store_t *store,
+    const char *conversation_id,
+    ollamac_file_checkpoint_t **out_items,
+    size_t *out_count
+) {
+    return list_checkpoints_impl(store, conversation_id, NULL, out_items, out_count);
+}
+
+int ollamac_store_list_checkpoints_for_message(
+    ollamac_store_t *store,
+    const char *conversation_id,
+    const char *message_id,
+    ollamac_file_checkpoint_t **out_items,
+    size_t *out_count
+) {
+    if (!message_id || message_id[0] == '\0') {
+        return -1;
+    }
+    return list_checkpoints_impl(store, conversation_id, message_id, out_items, out_count);
+}
+
+int ollamac_store_delete_checkpoint(ollamac_store_t *store, const char *id) {
+    if (!store || !id || id[0] == '\0') {
+        return -1;
+    }
+    pthread_mutex_lock(&store->mu);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(store->db, "DELETE FROM file_checkpoints WHERE id = ?1;", -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&store->mu);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+void ollamac_store_free_checkpoints(ollamac_file_checkpoint_t *items, size_t count) {
+    if (!items) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        free(items[i].id);
+        free(items[i].conversation_id);
+        free(items[i].message_id);
+        free(items[i].rel_path);
+        free(items[i].backup_path);
     }
     free(items);
 }

@@ -310,6 +310,15 @@ struct ComposerView: View {
             pendingDroppedItems = []
             handleDroppedItems(incoming)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .ollamacInsertComposerReference)) { note in
+            guard let ref = note.object as? String, !ref.isEmpty else { return }
+            guard chatController.selectedConversationId != nil else { return }
+            if !draftText.isEmpty && !draftText.hasSuffix(" ") && !draftText.hasSuffix("\n") {
+                draftText.append(" ")
+            }
+            draftText.append(ref)
+            NotificationCenter.default.post(name: .ollamacFocusComposer, object: nil)
+        }
     }
 
     private func syncComposerState(to newConversationId: String?) {

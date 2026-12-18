@@ -259,6 +259,83 @@ public struct OllamaServerSettings: Codable, Equatable, Sendable {
     }
 }
 
+public struct OllamaAgentSettings: Codable, Equatable, Sendable {
+    /// Empty string uses `$SHELL` (falling back to `/bin/zsh`).
+    public var defaultShell: String
+    public var defaultApprovalMode: CommandApprovalMode
+    public var commandTimeoutSeconds: Int
+    public var maxToolSteps: Int
+    public var maxModelOutputBytes: Int
+    public var maxTerminalBufferBytes: Int
+
+    public init(
+        defaultShell: String = "",
+        defaultApprovalMode: CommandApprovalMode = .safe,
+        commandTimeoutSeconds: Int = 120,
+        maxToolSteps: Int = 25,
+        maxModelOutputBytes: Int = 16_384,
+        maxTerminalBufferBytes: Int = 2_097_152
+    ) {
+        self.defaultShell = defaultShell
+        self.defaultApprovalMode = defaultApprovalMode
+        self.commandTimeoutSeconds = commandTimeoutSeconds
+        self.maxToolSteps = maxToolSteps
+        self.maxModelOutputBytes = maxModelOutputBytes
+        self.maxTerminalBufferBytes = maxTerminalBufferBytes
+    }
+
+    public var resolvedShellPath: String {
+        let trimmed = defaultShell.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, FileManager.default.isExecutableFile(atPath: trimmed) {
+            return trimmed
+        }
+        if let envShell = ProcessInfo.processInfo.environment["SHELL"],
+           !envShell.isEmpty,
+           FileManager.default.isExecutableFile(atPath: envShell) {
+            return envShell
+        }
+        if FileManager.default.isExecutableFile(atPath: "/bin/zsh") {
+            return "/bin/zsh"
+        }
+        return "/bin/sh"
+    }
+
+    public var effectiveTimeoutSeconds: Int {
+        min(3600, max(5, commandTimeoutSeconds))
+    }
+
+    public var effectiveMaxToolSteps: Int {
+        min(100, max(1, maxToolSteps))
+    }
+
+    public var effectiveMaxModelOutputBytes: Int {
+        min(131_072, max(2_048, maxModelOutputBytes))
+    }
+
+    public var effectiveMaxTerminalBufferBytes: Int {
+        min(16_777_216, max(65_536, maxTerminalBufferBytes))
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case defaultShell
+        case defaultApprovalMode
+        case commandTimeoutSeconds
+        case maxToolSteps
+        case maxModelOutputBytes
+        case maxTerminalBufferBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        defaultShell = try c.decodeIfPresent(String.self, forKey: .defaultShell) ?? ""
+        defaultApprovalMode = try c.decodeIfPresent(CommandApprovalMode.self, forKey: .defaultApprovalMode) ?? .safe
+        commandTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .commandTimeoutSeconds) ?? 120
+        maxToolSteps = try c.decodeIfPresent(Int.self, forKey: .maxToolSteps) ?? 25
+        maxModelOutputBytes = try c.decodeIfPresent(Int.self, forKey: .maxModelOutputBytes) ?? 16_384
+        maxTerminalBufferBytes = try c.decodeIfPresent(Int.self, forKey: .maxTerminalBufferBytes) ?? 2_097_152
+    }
+}
+
 @MainActor
 public final class OllamaSettingsStore: ObservableObject {
     @Published public var appearance: AppAppearancePreference {
@@ -270,6 +347,9 @@ public final class OllamaSettingsStore: ObservableObject {
     @Published public var server: OllamaServerSettings {
         didSet { persistServer() }
     }
+    @Published public var agent: OllamaAgentSettings {
+        didSet { persistAgent() }
+    }
     @Published public var defaultModelName: String {
         didSet { defaults.set(defaultModelName, forKey: Keys.defaultModelName) }
     }
@@ -280,6 +360,7 @@ public final class OllamaSettingsStore: ObservableObject {
         static let appearance = "OllaMac.appearance"
         static let generation = "OllaMac.generationSettings"
         static let server = "OllaMac.serverSettings"
+        static let agent = "OllaMac.agentSettings"
         static let defaultModelName = "OllaMac.defaultModelName"
     }
 
@@ -307,6 +388,13 @@ public final class OllamaSettingsStore: ObservableObject {
             self.server = OllamaServerSettings()
         }
 
+        if let agentData = defaults.data(forKey: Keys.agent),
+           let decodedAgent = try? JSONDecoder().decode(OllamaAgentSettings.self, from: agentData) {
+            self.agent = decodedAgent
+        } else {
+            self.agent = OllamaAgentSettings()
+        }
+
         self.defaultModelName = defaults.string(forKey: Keys.defaultModelName) ?? ""
     }
 
@@ -318,10 +406,15 @@ public final class OllamaSettingsStore: ObservableObject {
         server = OllamaServerSettings()
     }
 
+    public func resetAgentToDefaults() {
+        agent = OllamaAgentSettings()
+    }
+
     public func resetAllToDefaults() {
         appearance = .system
         generation = OllamaGenerationSettings()
         server = OllamaServerSettings()
+        agent = OllamaAgentSettings()
         defaultModelName = ""
     }
 
@@ -338,6 +431,12 @@ public final class OllamaSettingsStore: ObservableObject {
     private func persistServer() {
         if let data = try? JSONEncoder().encode(server) {
             defaults.set(data, forKey: Keys.server)
+        }
+    }
+
+    private func persistAgent() {
+        if let data = try? JSONEncoder().encode(agent) {
+            defaults.set(data, forKey: Keys.agent)
         }
     }
 }
