@@ -53,7 +53,9 @@ struct MessageBubbleView: View {
     }
 
     var body: some View {
-        let minSideMargin = max(isOutgoing ? 52 : 70, rowWidth - maxContentWidth - 32)
+        let sideReserve: CGFloat = isOutgoing ? 56 : 74
+        let effectiveMaxWidth = max(100, min(maxContentWidth, rowWidth - sideReserve))
+        let minSideMargin = max(isOutgoing ? 28 : 42, rowWidth - effectiveMaxWidth - 36)
         HStack(alignment: .bottom, spacing: 6) {
             if isOutgoing {
                 Spacer(minLength: minSideMargin)
@@ -119,7 +121,7 @@ struct MessageBubbleView: View {
                         activeCheckpointIds: activeCheckpointIds,
                         hideThinkingByDefault: hideThinkingByDefault,
                         showTail: showTail,
-                        maxContentWidth: max(120, maxContentWidth - 34),
+                        maxContentWidth: max(100, effectiveMaxWidth - 34),
                         onResolveApproval: onResolveApproval,
                         onRevertCheckpoint: onRevertCheckpoint,
                         onStopCommand: onStopCommand,
@@ -164,7 +166,7 @@ struct MessageBubbleView: View {
                                 MarkdownBlocksView(
                                     messageId: message.id,
                                     blocks: blocks,
-                                    maxContentWidth: max(120, maxContentWidth - 34),
+                                    maxContentWidth: max(100, effectiveMaxWidth - 34),
                                     isStreaming: false,
                                     hideThinkingByDefault: hideThinkingByDefault,
                                     onQuoteSelection: { selectedQuote in
@@ -187,6 +189,7 @@ struct MessageBubbleView: View {
                     }
                 }
             }
+            .frame(maxWidth: effectiveMaxWidth, alignment: isOutgoing ? .trailing : .leading)
             .overlay(
                 RoundedRectangle(cornerRadius: 17, style: .continuous)
                     .stroke(Color.accentColor.opacity(isHighlighted ? 0.75 : 0.0), lineWidth: 2)

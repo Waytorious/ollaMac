@@ -15,6 +15,7 @@ struct CodeWorkspaceView: View {
     @State private var dragStartFilesWidth: CGFloat?
     @State private var dragStartChatWidth: CGFloat?
     @State private var dragStartTerminalHeight: CGFloat?
+    @State private var activeCheckpointCount: Int = 0
 
     private var selectedConversation: ConversationRecord? {
         guard let id = chatController.selectedConversationId else { return nil }
@@ -78,15 +79,19 @@ struct CodeWorkspaceView: View {
         .onAppear {
             workspaceState.syncWorkspace(path: workspacePath)
             terminalManager.bind(to: chatController)
+            refreshCheckpointCount()
         }
         .onChange(of: workspacePath) { newPath in
             workspaceState.syncWorkspace(path: newPath)
+            refreshCheckpointCount()
         }
         .onChange(of: chatController.selectedConversationId) { _ in
             workspaceState.checkpointsRefreshToken &+= 1
+            refreshCheckpointCount()
         }
         .onChange(of: chatController.checkpointsRevision) { _ in
             workspaceState.bumpRefresh()
+            refreshCheckpointCount()
         }
         .onReceive(NotificationCenter.default.publisher(for: .ollamacOpenCodeFile)) { note in
             guard let info = note.userInfo,
@@ -185,6 +190,27 @@ struct CodeWorkspaceView: View {
             }
 
             Spacer(minLength: 6)
+
+            if activeCheckpointCount > 0 && !workspaceState.showFilesPane {
+                Button(action: { workspaceState.showFilesPane = true }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "pencil.circle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(NSColor.systemOrange))
+                        Text("\(activeCheckpointCount) Change\(activeCheckpointCount == 1 ? "" : "s")")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(NSColor.labelColor))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color(NSColor.systemOrange).opacity(0.12))
+                    )
+                }
+                .buttonStyle(PlainButtonStyle())
+                .help("Open Explorer to review or revert changed files")
+            }
 
             if let conv = selectedConversation {
                 Picker("", selection: approvalModeBinding(for: conv)) {
@@ -355,6 +381,7 @@ struct CodeWorkspaceView: View {
                     }
 
                     if workspaceState.showChatPane {
+                        let isSplitWithDrawers = workspaceState.showFilesPane || hasCenter
                         VStack(spacing: 0) {
                             if showNonToolWarning {
                                 nonToolWarningBanner
@@ -366,7 +393,7 @@ struct CodeWorkspaceView: View {
                                 onOpenModels: onOpenModels,
                                 onOpenSettings: onOpenSettings,
                                 onRestartOllama: onRestartOllama,
-                                isEmbeddedInCodeMode: true
+                                isEmbeddedInCodeMode: isSplitWithDrawers
                             )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
@@ -474,6 +501,15 @@ struct CodeWorkspaceView: View {
             chatController.refreshWorkspaceGitStatus(for: convId)
         }
         workspaceState.bumpRefresh()
+        refreshCheckpointCount()
+    }
+
+    private func refreshCheckpointCount() {
+        guard let convId = selectedConversation?.id else {
+            activeCheckpointCount = 0
+            return
+        }
+        activeCheckpointCount = ((try? chatController.store.listCheckpoints(conversationId: convId)) ?? []).count
     }
 }
 

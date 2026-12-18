@@ -10,7 +10,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-static const char *kWatchdogVersion = "2.0";
+static const char *kWatchdogVersion = "2.1";
 static volatile sig_atomic_t g_clean_shutdown = 0;
 
 static void handle_clean_signal(int sig) {

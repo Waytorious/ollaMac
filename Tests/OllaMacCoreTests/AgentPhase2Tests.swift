@@ -302,6 +302,21 @@ struct AgentPhase2Tests {
         #expect(afterLoop?.content.contains("Stopped automatic tool loop") == true)
         #expect(server.recordedRequests().filter { $0.path == "/api/chat" }.count == 3)
 
+        // Verify Turn 2 history carries Turn 1's recorded tool actions so the model remembers them.
+        server.clearQueuedAndRecorded()
+        server.enqueueChunked(["{\"model\":\"coder-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Yes, I remember creating hello.txt.\"},\"done\":true}\n"])
+        await MainActor.run { ctrl.selectModel("coder-model") }
+        await ctrl.sendMessage(text: "What did you just do?", conversationId: convId)
+        let followUpReq = try #require(server.recordedRequests().last(where: { $0.path == "/api/chat" }))
+        let followUpJSON = try #require(JSONSerialization.jsonObject(with: Data(followUpReq.body.utf8)) as? [String: Any])
+        let followUpMsgs = try #require(followUpJSON["messages"] as? [[String: Any]])
+        let priorAssistantTexts = followUpMsgs
+            .filter { ($0["role"] as? String) == "assistant" }
+            .compactMap { $0["content"] as? String }
+            .joined(separator: "\n")
+        #expect(priorAssistantTexts.contains("[Actions executed in this turn:"))
+        #expect(priorAssistantTexts.contains("notes.txt") || priorAssistantTexts.contains("write_file") || priorAssistantTexts.contains("read_file"))
+
         // Non-tool model in Code mode must receive NO tools payload.
         server.clearQueuedAndRecorded()
         server.enqueueChunked(["{\"model\":\"plain-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Manual response.\"},\"done\":true}\n"])

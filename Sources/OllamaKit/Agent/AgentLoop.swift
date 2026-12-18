@@ -93,4 +93,52 @@ public enum AgentLoop {
         }
         return events
     }
+
+    /// Formats a concise, model-agnostic summary of prior-turn tool actions so subsequent turns
+    /// remember exactly which files were inspected/modified and which commands ran and exited.
+    public static func formatToolEventsSummaryForHistory(_ events: [AgentToolEvent], maxChars: Int = 1400) -> String {
+        guard !events.isEmpty else { return "" }
+        var lines: [String] = []
+        var total = 0
+
+        for ev in events {
+            let line: String
+            switch ev.kind {
+            case .writeFile, .editFile:
+                let target = ev.filePath.isEmpty ? ev.title : ev.filePath
+                let stats = (ev.additions > 0 || ev.deletions > 0) ? " (+\(ev.additions) -\(ev.deletions))" : ""
+                let err = ev.errorMessage.isEmpty ? "" : " error: \(compactOneLine(ev.errorMessage, maxLen: 120))"
+                line = "- \(ev.kind.rawValue) '\(target)'\(stats) [\(ev.status.rawValue)]\(err)"
+            case .runCommand:
+                let cmd = compactOneLine(ev.command.isEmpty ? ev.title : ev.command, maxLen: 120)
+                let exitInfo = ev.exitCode.map { " exit=\($0)" } ?? ""
+                let outSnippet = ev.outputPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? ""
+                    : " output: \"\(compactOneLine(ev.outputPreview, maxLen: 140))\""
+                let err = ev.errorMessage.isEmpty ? "" : " error: \(compactOneLine(ev.errorMessage, maxLen: 120))"
+                line = "- run_command '\(cmd)' [\(ev.status.rawValue)\(exitInfo)]\(outSnippet)\(err)"
+            case .listFiles, .searchText, .readFile, .webSearch, .fetchWebpage:
+                let detail = ev.detail.isEmpty ? "" : " (\(compactOneLine(ev.detail, maxLen: 80)))"
+                let err = ev.errorMessage.isEmpty ? "" : " error: \(compactOneLine(ev.errorMessage, maxLen: 100))"
+                line = "- \(ev.kind.rawValue): \(compactOneLine(ev.title, maxLen: 100))\(detail) [\(ev.status.rawValue)]\(err)"
+            }
+            if total + line.count + 1 > maxChars && !lines.isEmpty {
+                lines.append("- ... (\(events.count - lines.count) more actions omitted)")
+                break
+            }
+            lines.append(line)
+            total += line.count + 1
+        }
+        return "[Actions executed in this turn:\n" + lines.joined(separator: "\n") + "]"
+    }
+
+    private static func compactOneLine(_ text: String, maxLen: Int) -> String {
+        let single = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if single.count <= maxLen { return single }
+        return String(single.prefix(max(1, maxLen - 1))) + "…"
+    }
 }

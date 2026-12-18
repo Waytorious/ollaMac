@@ -72,6 +72,14 @@ struct TerminalPaneView: View {
                 terminalManager.activeTabId = first.id
             }
         }
+        .onChange(of: workspacePath) { newPath in
+            terminalManager.ensureShellTab(
+                conversationId: conversationId,
+                cwd: newPath,
+                shellPath: settingsStore.agent.resolvedShellPath,
+                maxBufferBytes: settingsStore.agent.effectiveMaxTerminalBufferBytes
+            )
+        }
         .onReceive(chatController.$toolEventsByMessageId) { map in
             terminalManager.syncCommandStatuses(from: map)
         }

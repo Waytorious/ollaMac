@@ -1790,19 +1790,29 @@ public final class ChatController: ObservableObject {
             }
 
             let attachedRecords = groupedAttachments[msg.id] ?? []
+            var historyContent = formattedText
+            if msg.role == "assistant", !msg.toolEventsJSON.isEmpty {
+                let events = AgentLoop.decodeToolEvents(msg.toolEventsJSON)
+                let summary = AgentLoop.formatToolEventsSummaryForHistory(events)
+                if !summary.isEmpty {
+                    historyContent = historyContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? summary
+                        : summary + "\n\n" + historyContent
+                }
+            }
             if msg.role == "assistant",
-               formattedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               historyContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                attachedRecords.isEmpty {
                 continue
             }
             if attachedRecords.isEmpty {
-                result.append(OllamaChatMessage(role: msg.role, content: formattedText))
+                result.append(OllamaChatMessage(role: msg.role, content: historyContent))
                 continue
             }
 
             var textParts: [String] = []
-            if !formattedText.isEmpty {
-                textParts.append(formattedText)
+            if !historyContent.isEmpty {
+                textParts.append(historyContent)
             }
             var images: [String] = []
             for rec in attachedRecords {

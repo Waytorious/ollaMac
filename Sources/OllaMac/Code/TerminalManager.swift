@@ -17,6 +17,7 @@ struct TerminalTab: Identifiable, Equatable {
     var exitCode: Int32?
     var outputText: String
     var startedAt: Date
+    var createdWithWorkspace: Bool = false
 }
 
 @MainActor
@@ -72,15 +73,22 @@ final class TerminalManager: ObservableObject {
     }
 
     func ensureShellTab(conversationId: String, cwd: String, shellPath: String, maxBufferBytes: Int) {
-        let existing = tabs.first { tab in
+        let hasWorkspace = !cwd.isEmpty && FileManager.default.fileExists(atPath: cwd)
+        if let idx = tabs.firstIndex(where: { tab in
             if case .shell = tab.kind, tab.conversationId == conversationId {
                 return true
             }
             return false
-        }
-        if existing != nil {
+        }) {
+            // If an initial shell opened in ~ before a workspace folder was selected, replace it so it starts inside the project.
+            if hasWorkspace && !tabs[idx].createdWithWorkspace && tabs[idx].outputText.count < 200 {
+                let staleId = tabs[idx].id
+                closeTab(id: staleId)
+                createShellTab(conversationId: conversationId, cwd: cwd, shellPath: shellPath, maxBufferBytes: maxBufferBytes)
+                return
+            }
             if activeTabId == nil {
-                activeTabId = existing?.id
+                activeTabId = tabs[idx].id
             }
             return
         }
@@ -128,6 +136,7 @@ final class TerminalManager: ObservableObject {
         }.count
         let title = shellCount == 0 ? shellName : "\(shellName) \(shellCount + 1)"
 
+        let hasValidWorkspace = !cwd.isEmpty && FileManager.default.fileExists(atPath: cwd)
         let tab = TerminalTab(
             id: tabId,
             title: title,
@@ -136,7 +145,8 @@ final class TerminalManager: ObservableObject {
             isRunning: true,
             exitCode: nil,
             outputText: "",
-            startedAt: Date()
+            startedAt: Date(),
+            createdWithWorkspace: hasValidWorkspace
         )
         tabs.append(tab)
         activeTabId = tabId

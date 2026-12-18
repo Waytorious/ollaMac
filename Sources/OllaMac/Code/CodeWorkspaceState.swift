@@ -39,13 +39,13 @@ struct CodeTab: Identifiable, Equatable {
 @MainActor
 final class CodeWorkspaceState: ObservableObject {
     private enum Keys {
-        static let showFiles = "OllaMac.code.showFiles"
-        static let showEditor = "OllaMac.code.showEditor"
-        static let showTerminal = "OllaMac.code.showTerminal"
-        static let showChat = "OllaMac.code.showChat"
-        static let filesWidth = "OllaMac.code.filesWidth"
-        static let chatWidth = "OllaMac.code.chatWidth"
-        static let terminalHeight = "OllaMac.code.terminalHeight"
+        static let showFiles = "OllaMac.code.v2.showFiles"
+        static let showEditor = "OllaMac.code.v2.showEditor"
+        static let showTerminal = "OllaMac.code.v2.showTerminal"
+        static let showChat = "OllaMac.code.v2.showChat"
+        static let filesWidth = "OllaMac.code.v2.filesWidth"
+        static let chatWidth = "OllaMac.code.v2.chatWidth"
+        static let terminalHeight = "OllaMac.code.v2.terminalHeight"
     }
 
     @Published var tabs: [CodeTab] = []
@@ -82,19 +82,20 @@ final class CodeWorkspaceState: ObservableObject {
 
     init() {
         let ud = UserDefaults.standard
-        self.showFilesPane = ud.object(forKey: Keys.showFiles) as? Bool ?? true
-        self.showEditorPane = ud.object(forKey: Keys.showEditor) as? Bool ?? true
-        self.showTerminalPane = ud.object(forKey: Keys.showTerminal) as? Bool ?? true
+        // Chat-first layout: optional Explorer, Editor, and Terminal drawers stay collapsed until opened.
+        self.showFilesPane = ud.object(forKey: Keys.showFiles) as? Bool ?? false
+        self.showEditorPane = ud.object(forKey: Keys.showEditor) as? Bool ?? false
+        self.showTerminalPane = ud.object(forKey: Keys.showTerminal) as? Bool ?? false
         self.showChatPane = ud.object(forKey: Keys.showChat) as? Bool ?? true
 
         let fw = ud.double(forKey: Keys.filesWidth)
-        self.filesPaneWidth = fw >= 140 ? CGFloat(fw) : 220
+        self.filesPaneWidth = fw >= 160 ? CGFloat(fw) : 230
 
         let cw = ud.double(forKey: Keys.chatWidth)
-        self.chatPaneWidth = cw >= 220 ? CGFloat(cw) : 360
+        self.chatPaneWidth = cw >= 280 ? CGFloat(cw) : 420
 
         let th = ud.double(forKey: Keys.terminalHeight)
-        self.terminalPaneHeight = th >= 90 ? CGFloat(th) : 190
+        self.terminalPaneHeight = th >= 100 ? CGFloat(th) : 210
     }
 
     var activeTab: CodeTab? {

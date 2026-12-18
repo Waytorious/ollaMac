@@ -244,11 +244,12 @@ struct ChatPaneView: View {
 
     private var transcriptScrollView: some View {
         GeometryReader { geo in
+            let horizontalPadding: CGFloat = isEmbeddedInCodeMode ? 12 : 18
+            let rowAvailableWidth = max(180, geo.size.width - horizontalPadding * 2)
             let rawWidth = isEmbeddedInCodeMode
-                ? min(580, max(180, geo.size.width - 72))
-                : min(580, max(240, geo.size.width - 150))
+                ? min(620, max(120, rowAvailableWidth - 68))
+                : min(640, max(180, rowAvailableWidth - 110))
             let maxBubbleWidth = floor(rawWidth / 8.0) * 8.0
-            let rowAvailableWidth = max(isEmbeddedInCodeMode ? 200 : 240, geo.size.width - (isEmbeddedInCodeMode ? 20 : 36))
             let allMessages = chatController.messages
             let hiddenCount = max(0, allMessages.count - visibleMessageLimit)
             let visibleMessages = hiddenCount > 0 ? Array(allMessages.suffix(visibleMessageLimit)) : allMessages
@@ -445,8 +446,8 @@ struct ChatPaneView: View {
                                 .frame(height: 8)
                                 .id("transcript-bottom")
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
+                        .frame(width: geo.size.width, alignment: .leading)
+                        .padding(.horizontal, horizontalPadding)
                         .padding(.top, 12)
                         .padding(.bottom, 6)
                         .background(

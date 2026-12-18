@@ -37,7 +37,7 @@ public struct WebGroundContext: Equatable, Sendable {
 public enum OllamaWebSearch {
     private static let browserUserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    private static let appUserAgent = "OllaMac/2.0 (https://github.com/Waytorious/ollaMac)"
+    private static let appUserAgent = "OllaMac/2.1 (https://github.com/Waytorious/ollaMac)"
 
     public static var ollamaToolDefinitions: [[String: Any]] {
         [
